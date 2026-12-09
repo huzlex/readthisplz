@@ -100,6 +100,27 @@ If several files match, it lists them and asks. It never guesses.
 
 A URL is downloaded once into the cache folder (`_web`). Requests to `arxiv.org` are spaced 15 seconds apart, as its `robots.txt` asks, even across separate runs. `rtplz check <url>` downloads it again, so a changed page shows up as new content. Only `http` and `https` are fetched, up to 60 MB. Old `.doc`, `.ppt` and `.xls` files are not supported: save them as DOCX, PPTX, XLSX or PDF first. The row limit protects your token bill and the coverage claim. A partial read of a data set would pretend to be a full one. To change it on purpose, set `RR_MAX_ROWS`.
 
+## Languages
+
+Chinese, Japanese and Korean work, as do Russian, Greek, accented Latin scripts and anything else in Unicode. Chinese and Japanese have no spaces between words, so a "word" count would call a whole page one word. Plain word counting does not work there. This tool counts **reading units**: one Chinese or Japanese character is one unit, and every other run of text between spaces (Korean words, Russian words) is one unit.
+
+| What | How it handles CJK and other scripts |
+| --- | --- |
+| Chunk size | About 900 units, so about 900 characters of Chinese or Japanese, about 900 words of Korean or English |
+| Proof-of-reading quote | At least 12 characters for Chinese and Japanese, 6 words otherwise. It must come from the last third. `next` prints the starting characters and a clean phrase to copy. |
+| Quote matching | Compares letters and digits only, after Unicode normalisation. Spacing, punctuation, full-width versus ASCII digits and letters (`３０％` and `30%`), italic maths letters (`𝜏` and `τ`) and hyphenation do not cause refusals. A quote with no letters or digits is refused. |
+| Numbers in notes | Whole numbers only (`95` does not match inside `195`). A number written next to Chinese characters is checked. Full-width digits match ASCII ones. |
+| Detection | `extract` prints `script: Chinese`, `Japanese` or `Korean`. |
+| Keywords (vault) | Two-character terms for Chinese and Japanese, words for Korean and Russian. English stop words are removed. |
+| Floors | 40 units for web pages and documents, 200 for PDFs. |
+
+**Limits for these languages**
+- PDFs with Chinese, Japanese or Korean text need the poppler font data. If characters come out missing or as `?`, install `poppler-data` (Linux: `apt install poppler-data`) and extract again. `extract` warns when many characters are unmapped.
+- Tested on real Wikipedia PDF exports in Chinese, Japanese and Korean, and on generated Chinese, Japanese, Korean and Russian text, Word and web files. Not tested on scanned CJK documents (there is no OCR), vertical Japanese text, right-to-left scripts (Arabic, Hebrew), or Thai and other scripts with no word spaces.
+- Chinese numerals (三百, 五十) are not treated as numbers by `verify`. Only digits are.
+- Keywords for Chinese and Japanese are crude two-character terms. Pass `--keywords` with terms you choose.
+- Special glyphs in maths fonts can map to the wrong character in the PDF itself (a sum sign came out as `Í` in one test). The equation chunk says so.
+
 ## What happens on a read
 
 1. **Check.** The file is hashed. Already read? You get the saved notes and no re-read.

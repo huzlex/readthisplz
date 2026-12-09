@@ -140,3 +140,12 @@ A [2024 study](https://arxiv.org/pdf/2410.23609) reports that models summarise t
 
 **What are the three names?**
 `readthisplz`, `rtplz` and `plzreadthis` all run the same program, and `/readthisplz`, `/rtplz`, `/plzreadthis` are the same skill in Claude Code.
+
+**Does it work with Chinese, Japanese and Korean?**
+Yes. Chinese and Japanese text has no spaces, so the tool counts one unit per character instead of per word. Korean uses spaces, so its words are units. Quotes need at least 12 characters in Chinese and Japanese. See "Languages" in the README for the limits, including the poppler font data that CJK PDFs need.
+
+**Why was the old word count wrong for Chinese?**
+It split on spaces. A page of Chinese has none, so a whole page counted as one word. Chunks were one giant piece, the 40-word floor was wrong, and quote matching dropped every non-ASCII letter, which left Chinese quotes empty. An empty quote matches everywhere, so any Chinese quote would have passed. All of that is fixed and has tests.
+
+**Why does `verify` say a number is missing when the digits are in the text?**
+`verify` matches whole numbers. `95` is not found inside `195`, and `1,250` equals `1250`. Full-width digits and percent signs (`３０％`) count as ASCII. If a number sits next to a letter (`5K`, `10x`), it is not treated as a number on either side.

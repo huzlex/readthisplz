@@ -47,12 +47,18 @@ class T(unittest.TestCase):
         self.assertIn("coverage 1/", rr("status", self.o).stdout)
 
     def test_invented_number_in_note_fails_and_source_number_passes(self):
-        self._mark_all()
-        good = self.d / "g.md"; good.write_text("The text lists w0x5 only. Count 249 (c001).\n")
-        bad = self.d / "b.md"; bad.write_text("Returns were 41.7% over 90 days (c001).\n")
-        self.assertEqual(rr("verify", self.o, str(good)).returncode, 0)
-        r = rr("verify", self.o, str(bad)); self.assertNotEqual(r.returncode, 0); self.assertIn("41.7%", r.stdout)
-        self.assertEqual(rr("verify", self.o, str(bad), "--allow", "41.7%", "--allow", "90").returncode, 0)
+        d = pathlib.Path(tempfile.mkdtemp()); f = d / "n.txt"; f.write_text(" ".join(f"w{i}" for i in range(300)) + " the count was 249 units and returns were 17.5 percent over 90 days"); o = str(d / "o"); rr("extract", str(f), o)
+        tt = (pathlib.Path(o) / "chunks" / "c001.txt").read_text().split(); rr("mark", o, "c001", "--quote", " ".join(tt[-8:]), "--gist", "marks this chunk as read now")
+        good = d / "g.md"; good.write_text("The count was 249 (c001) and returns were 17.5% over 90 days (c001).\n"); self.assertEqual(rr("verify", o, str(good)).returncode, 0, rr("verify", o, str(good)).stdout)
+        bad = d / "b.md"; bad.write_text("Returns were 41.7% over 90 days (c001).\n"); r = rr("verify", o, str(bad)); self.assertNotEqual(r.returncode, 0); self.assertIn("41.7", r.stdout)
+        self.assertEqual(rr("verify", o, str(bad), "--allow", "41.7%").returncode, 0)
+
+    def test_a_number_must_match_as_a_whole_number_not_as_part_of_a_longer_one(self):
+        d = pathlib.Path(tempfile.mkdtemp()); f = d / "w.txt"; f.write_text(" ".join(f"w{i}" for i in range(300)) + " the value was 195 units and 1,250 items in total"); o = str(d / "o"); rr("extract", str(f), o)
+        tt = (pathlib.Path(o) / "chunks" / "c001.txt").read_text().split(); rr("mark", o, "c001", "--quote", " ".join(tt[-8:]), "--gist", "marks this chunk as read now")
+        n = d / "n.md"; n.write_text("The value was 95 units (c001).\n"); r = rr("verify", o, str(n)); self.assertNotEqual(r.returncode, 0); self.assertIn("number 95 is not in the source", r.stdout)     # 95 is inside 195: not a match
+        n.write_text("The value was 195 units and 1250 items (c001).\n"); self.assertEqual(rr("verify", o, str(n)).returncode, 0)                                            # commas are ignored
+
     def test_giant_single_paragraph_is_still_chunked(self):
         (self.d / "g.txt").write_text(" ".join(f"t{i}" for i in range(5000)))
         rr("extract", str(self.d / "g.txt"), str(self.d / "go"))
@@ -144,12 +150,6 @@ class T(unittest.TestCase):
     def _marked(self):
         for i in range(1, self.n + 1):
             t = (pathlib.Path(self.o) / "chunks" / f"c{i:03d}.txt").read_text().split(); rr("mark", self.o, f"c{i:03d}", "--quote", " ".join(t[-8:]), "--gist", "marks this chunk as read now")
-
-    def test_verify_demands_the_number_be_in_the_chunk_you_cited(self):
-        self._marked(); n = pathlib.Path(self.o) / "n.md"
-        n.write_text("The text has w1x7 and also w3x9 (c001).\n"); r = rr("verify", self.o, str(n))                       # w3x9 is real, but lives in c003
-        self.assertEqual(r.returncode, 0, r.stdout)                                                                        # words are not numbers: control case
-        n.write_text("The count was 249 in the data (c001) and 249 here (c002).\n"); self.assertEqual(rr("verify", self.o, str(n)).returncode, 0)
 
     def test_verify_names_the_chunk_where_a_miscited_number_really_is(self):
         d = pathlib.Path(tempfile.mkdtemp()); f = d / "m.txt"

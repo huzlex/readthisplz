@@ -1,4 +1,7 @@
 import importlib.util, json, os, pathlib, subprocess, sys, tempfile, unittest
+
+def load_core_module():
+    spec = importlib.util.spec_from_file_location("rrcore", pathlib.Path(__file__).resolve().parents[1] / "readthisplz" / "core.py"); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); return m
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 os.environ["PYTHONPATH"] = str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")   # subprocesses can import the package
 CMD = [sys.executable, "-m", "readthisplz"]
@@ -139,5 +142,50 @@ class E(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr); self.assertIn("Pillow not installed", r.stdout); self.assertIn("table", r.stdout)
         v = subprocess.run([*CMD, "extract", str(self.pdf), "--visual", "--force"], capture_output=True, text=True, encoding="utf-8", env=env)
         self.assertNotEqual(v.returncode, 0); self.assertIn("pip install pillow", v.stderr)
+
+
+    def test_figure_text_is_extracted_as_a_chunk_and_counts_as_partly_read(self):
+        labels = [(w, 6) for w in ("Latency", "Backend", "0.92", "0.40", "12.5%", "Lexical", "KeyPath", "0.78")]
+        self._pdf([filler("a", 250), labels + [("Figure 1: Latency by backend", 9)] + [(l, 10) for l in filler("c", 60)]]); h, out = self.extract()
+        led = json.loads((h / "ledger.json").read_text()); el = led["elements"][0]; self.assertEqual((el["kind"], el["chunk"]), ("figure", "f001"))
+        txt = (h / "chunks" / "f001.txt").read_text(encoding="utf-8"); self.assertIn("[FIGURE TEXT Fig 1, page 2", txt)
+        for w in ("0.92", "12.5%", "Latency", "KeyPath"): self.assertIn(w, txt)
+        self.assertIn("1 figure texts", out); self.assertIn("figures 1 (NOT READ 1)", self.rr("status", str(h)).stdout)                  # unread until the agent marks the chunk
+        self.assertIn("\n", txt); self.assertNotIn("\\n", txt)                                                                           # real newlines, never a literal backslash-n
+        self.mark_all(h); st = self.rr("status", str(h)).stdout; self.assertIn("figures 1 (NOT READ 0)", st)
+        lim = self.rr("limits", str(h)).stdout; self.assertIn("Partly read: 1 figure(s)", lim); self.assertIn("Fig 1", lim); self.assertIn("Shapes, trends", lim)
+        n = self.d / "n.md"; n.write_text("Summary only.\n"); self.assertEqual(self.rr("verify", str(h), str(n)).returncode, 0, self.rr("verify", str(h), str(n)).stdout)   # nothing unread to name
+
+    def test_figure_text_can_be_switched_off_and_the_figure_is_then_not_read(self):
+        labels = [(w, 6) for w in ("Latency", "Backend", "0.92", "0.40", "12.5%", "Lexical")]
+        self._pdf([filler("a", 250), labels + [("Figure 1: Latency by backend", 9)] + [(l, 10) for l in filler("c", 60)]]); h, out = self.extract("--figure-text", "off")
+        self.assertNotIn("f001", [c["id"] for c in json.loads((h / "ledger.json").read_text())["chunks"]]); self.assertIn("NOT READ", out)
+
+    def test_a_figure_with_no_printed_text_stays_not_read(self):
+        self._pdf([filler("a", 250), {"lines": ["Figure 1: a photo"] + filler("b", 60), "rect": True}]); h, out = self.extract()
+        led = json.loads((h / "ledger.json").read_text()); fig = [e for e in led["elements"] if e["kind"] == "figure"][0]; self.assertNotIn("chunk", fig)
+        self.mark_all(h); self.assertIn("NOT READ", self.rr("status", str(h)).stdout)
+
+    def test_equation_text_chunk_has_the_math_lines_and_their_neighbours_and_is_marked_unverified(self):
+        eq = ["Before the equations we state the setting.", "The model is x = y + z (1)", "alpha = beta * gamma (2)", "delta <= epsilon + 3 (3)", "rho = sigma / tau (4)", "After the equations we continue."] + filler("d", 60)
+        self._pdf([filler("a", 250), eq]); h, out = self.extract(); led = json.loads((h / "ledger.json").read_text())
+        el = [e for e in led["elements"] if e["kind"] == "equation"][0]; self.assertEqual(el["chunk"], "q001"); txt = (h / "chunks" / "q001.txt").read_text(encoding="utf-8")
+        for expect in ("[EQUATION TEXT page 2", "x = y + z (1)", "rho = sigma / tau (4)", "Before the equations", "After the equations", "Check against a page image"): self.assertIn(expect, txt)
+        self.assertIn("equations 1 (NOT READ 1)", self.rr("status", str(h)).stdout); self.mark_all(h); self.assertIn("equations 1 (NOT READ 0)", self.rr("status", str(h)).stdout); self.assertIn("equation page(s) were read as TEXT only", self.rr("limits", str(h)).stdout)
+
+    def test_equation_text_off_leaves_the_page_not_read(self):
+        eq = ["x = y + z (1)", "alpha = beta (2)", "delta <= eps (3)"] + filler("d", 60); self._pdf([filler("a", 250), eq]); h, out = self.extract("--equation-text", "off")
+        self.assertNotIn("q001", [c["id"] for c in json.loads((h / "ledger.json").read_text())["chunks"]]); self.assertIn("equations 1 (NOT READ 1)", out)
+
+    def test_side_by_side_figures_get_the_text_of_their_own_column(self):
+        m = load_core_module(); pdf = self.d / "x.pdf"; pdf.write_bytes(b"%PDF"); key = str(pdf.resolve())
+        def line(x0, y0, x1, y1, text, n=1): return (x0, y0, x1, y1, text, n)
+        small = [line(60, 100 + 12 * i, 120, 108 + 12 * i, f"left{i} 1.{i}") for i in range(7)] + [line(330, 100 + 12 * i, 390, 108 + 12 * i, f"right{i} 9.{i}") for i in range(7)]
+        caps = [line(54, 231, 290, 240, "Figure 2: left chart", 4), line(318, 231, 560, 240, "Figure 3: right chart", 4)]
+        m.INV_LD[key] = [{"w": 612.0, "h": 792.0, "words": [], "anchors": [], "med": 10.0, "lines": small + caps}]
+        m.crop_text = lambda path, pg, box: " ".join(f"col@{int(box[0])}" for _ in range(5))
+        els = [{"id": "F01", "kind": "figure", "label": "Fig 2", "page": 1}, {"id": "F02", "kind": "figure", "label": "Fig 3", "page": 1}]
+        chunks = m.figure_text_chunks(pdf, els)
+        self.assertEqual((els[0]["chunk"], els[1]["chunk"]), ("f001", "f002")); self.assertIn("col@56", chunks[0]); self.assertIn("col@32", chunks[1])    # left figure = left crop, right figure = right crop
 
 if __name__ == "__main__": unittest.main()

@@ -14,9 +14,9 @@
   rtplz verify <outdir> [note.md ...]      exit 1 unless coverage 100% and every cited quote is verbatim
   rtplz vault <outdir> <vaultdir> [--keywords a,b,c]   build the Obsidian vault
 """
-import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, urllib.error, urllib.parse, urllib.request
+import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, unicodedata, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -42,6 +42,35 @@ under up us was we were what when where which while who will with would you your
 between within without using use used et al fig figure table eq equation""".split())
 
 _FOLD = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "\u2212": "-", "\ufb01": "fi", "\ufb02": "fl", "\u00a0": " "})
+
+CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f"        # kana, CJK ideographs, half-width katakana
+_UNIT = re.compile(rf"[{CJK}]|[^\s{CJK}]+")
+
+def units(t: str) -> list[str]:
+    """Reading units. Chinese and Japanese have no spaces between words, so each character is one unit. Korean uses spaces, so its words are units."""
+    return _UNIT.findall(t)
+
+def ulen(t: str) -> int: return len(_UNIT.findall(t))
+
+def is_cjk(t: str) -> bool:
+    letters = [ch for ch in t if ch.isalpha()]
+    return bool(letters) and sum(1 for ch in letters if re.match(rf"[{CJK}]", ch)) / len(letters) > 0.3
+
+def join_units(us: list[str]) -> str:
+    out = []
+    for i, u in enumerate(us):
+        if i and not (re.match(rf"[{CJK}]", us[i - 1]) and re.match(rf"[{CJK}]", u)): out.append(" ")
+        out.append(u)
+    return "".join(out)
+
+def script_of(t: str) -> str:
+    """The dominant non-Latin script, if it is a real share of the letters. Reference lists and URLs are Latin, so the share can be modest."""
+    kana = len(re.findall(r"[\u3040-\u30ff]", t)); han = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]", t)); hang = len(re.findall(r"[\uac00-\ud7af]", t)); lat = len(re.findall(r"[A-Za-z]", t))
+    tot = kana + han + hang + lat
+    if not tot or (kana + han + hang) / tot < 0.15: return ""
+    if hang > han + kana: return "Korean"
+    if kana > 0.1 * (kana + han): return "Japanese"
+    return "Chinese"
 
 def ws(s: str) -> str:
     """Collapse whitespace only. Document text keeps its curly quotes and dashes: that is what the author wrote."""
@@ -135,7 +164,7 @@ def html_extract(raw: str) -> dict:
     title = norm(_h.unescape(re.sub(r"<[^>]+>", "", m.group(1)))) if m else ""
     ps = _HTMLText(); ps.feed(raw); ps.close(); ps._flush()
     full, art = "\n\n".join(ps.paras), "\n\n".join(ps.art)
-    use = art if len(art.split()) >= 200 else full
+    use = art if ulen(art) >= 200 else full
     return {"title": title, "text": use, "images": ps.images if use is full else sum(1 for x in ps.art if x.startswith("[IMAGE"))}
 
 def html_to_text(raw: str) -> tuple[str, str]:
@@ -161,31 +190,31 @@ def load_text(p: pathlib.Path) -> str:
     return rtext(p)
 
 def split_long(para: str) -> list[str]:
-    if len(para.split()) <= CHUNK_WORDS:
+    if ulen(para) <= CHUNK_WORDS:
         return [para]
     lines, out, cur, n = para.split("\n"), [], [], 0
     for ln in lines:
-        w = len(ln.split())
+        w = ulen(ln)
         if cur and n + w > CHUNK_WORDS // 2:
             out.append("\n".join(cur)); cur, n = [], 0
         cur.append(ln); n += w
     if cur: out.append("\n".join(cur))
     final = []
-    for o in out:                                   # a single enormous line: cut by words
-        ws = o.split(" ")
-        final += [" ".join(ws[i:i + CHUNK_WORDS // 2]) for i in range(0, len(ws), CHUNK_WORDS // 2)] if len(ws) > CHUNK_WORDS else [o]
+    for o in out:                                   # a single enormous line: cut by units (Chinese and Japanese have no spaces to cut at)
+        us = units(o)
+        final += [join_units(us[i:i + CHUNK_WORDS // 2]) for i in range(0, len(us), CHUNK_WORDS // 2)] if len(us) > CHUNK_WORDS else [o]
     return final
 
 def chunk(text: str) -> list[str]:
     paras = [q for x in re.split(r"\n\s*\n", text) if x.strip() for q in split_long(x)]
     out, cur, n = [], [], 0
     for para in paras:
-        w = len(para.split())
+        w = ulen(para)
         if cur and n + w > CHUNK_WORDS:
             out.append("\n\n".join(cur)); cur, n = [], 0
         cur.append(para); n += w
     if cur: out.append("\n\n".join(cur))
-    while len(out) > 1 and len(out[-1].split()) < 150:       # a tiny last chunk makes the 'last third' quote check meaningless
+    while len(out) > 1 and ulen(out[-1]) < 150:       # a tiny last chunk makes the 'last third' quote check meaningless
         last = out.pop(); out[-1] = out[-1] + "\n\n" + last
     return out
 
@@ -201,23 +230,26 @@ def cmd_extract(a):
     out = pathlib.Path(a.outdir) if a.outdir else CACHE / sha_of(src)[:16]
     if (out / "ledger.json").exists() and not a.force:
         sys.exit(f"CACHED at {out}. Same bytes already extracted. Use recall, or --force to redo.")
-    if len(text.split()) > MAX_WORDS:
-        sys.exit(f"REFUSE: {src.name} has {len(text.split()):,} words (limit {MAX_WORDS:,}, about {int(MAX_WORDS * 1.3):,} tokens). A partial read would fake coverage. Split it, search it with a tool, or raise RR_MAX_WORDS on purpose.")
+    if ulen(text) > MAX_WORDS:
+        sys.exit(f"REFUSE: {src.name} has {ulen(text):,} words (limit {MAX_WORDS:,}, about {int(MAX_WORDS * 1.3):,} tokens). A partial read would fake coverage. Split it, search it with a tool, or raise RR_MAX_WORDS on purpose.")
     floor = 200 if src.suffix.lower() == ".pdf" else 40
-    if len(text.split()) < floor:
+    if ulen(text) < floor:
         sys.exit(f"REFUSE: under {floor} words extracted. A scanned PDF needs OCR first. A web page built by JavaScript needs a saved, rendered copy. Do not summarise.")
     (out / "chunks").mkdir(parents=True, exist_ok=True)
     warn = []
     if "(cid:" in text: warn.append("font glyphs lost: '(cid:' found. Equations and symbols may be missing.")
-    if len(re.findall(r"[^\x00-\x7f]", text)) > 0.05 * len(text): warn.append("over 5% non-ASCII: check maths and ligatures.")
-    if re.search(r"[a-z]- [a-z]", text): warn.append("hyphen line-breaks present: quotes may need a space after '-'.")
+    if len(re.findall(r"[^\x00-\x7f]", text)) > 0.05 * len(text) and not script_of(text): warn.append("over 5% non-ASCII: check maths and ligatures.")
+    if re.search(r"[a-z]- [a-z]", text) and not script_of(text): warn.append("hyphen line-breaks present: quotes may need a space after '-'.")
     if src.suffix.lower() == ".pdf":
         info = run(["pdfinfo", str(src)]).stdout
         m = re.search(r"Pages:\s+(\d+)", info)
-        if m and len(text.split()) / int(m.group(1)) < 150:
-            warn.append(f"only {len(text.split())/int(m.group(1)):.0f} words/page over {m.group(1)} pages: text may be missing (images, scans, tables). Check before trusting coverage.")
+        if m and ulen(text) / int(m.group(1)) < 150:
+            warn.append(f"only {ulen(text)/int(m.group(1)):.0f} words/page over {m.group(1)} pages: text may be missing (images, scans, tables). Check before trusting coverage.")
+    sc = script_of(text)
+    if sc: print(f"script: {sc}" + (" (each character counts as one unit; chunks, quotes and limits use characters)" if sc in ("Chinese", "Japanese") else ""))
+    if text.count("\ufffd") > max(5, 0.005 * len(text)): warn.append("many unmapped characters (U+FFFD). For Chinese, Japanese or Korean PDFs install poppler-data (Linux: apt install poppler-data), then extract again.")
     for w in warn: print("WARN", w)
-    chunks = chunk(text); prose = len(chunks); els = []; tchunks = []
+    chunks = chunk(text); prose = len(chunks); els = []; tchunks = []; fchunks = []; qchunks = []
     if src.is_dir(): els = bundle_cached(src)["elements"]
     if src.suffix.lower() in OFFICE: els = doc_elements(src)
     if src.suffix.lower() in (".html", ".htm"): els = html_elements(src)
@@ -231,20 +263,22 @@ def cmd_extract(a):
                  re.finditer(r"(?m)^(Table|Figure|Fig\.)\s*(\d+)\b", "\n".join(pdf_pages(src)))} - have
         if loose: print("WARN possible captions not matched (name them under 'Not read:' if unseen): " + ", ".join(sorted(loose)[:15]))
         if a.tables == "read": tchunks = table_chunks(src, els)
-    ids = [f"c{i:03d}" for i in range(1, prose + 1)] + [f"t{i:03d}" for i in range(1, len(tchunks) + 1)]
-    allc = chunks + tchunks
+        fchunks = figure_text_chunks(src, els) if a.figure_text == "on" else []
+        qchunks = equation_text_chunks(src, els) if a.equation_text == "on" else []
+    ids = [f"c{i:03d}" for i in range(1, prose + 1)] + [f"t{i:03d}" for i in range(1, len(tchunks) + 1)] + [f"f{i:03d}" for i in range(1, len(fchunks) + 1)] + [f"q{i:03d}" for i in range(1, len(qchunks) + 1)]
+    allc = chunks + tchunks + fchunks + qchunks
     for cid, c in zip(ids, allc): wtext(out / "chunks" / f"{cid}.txt", c)
     wtext(out / "meta.json", json.dumps({"source": str(src.resolve()), "sha256": sha_of(src), "title": title_of(src, text),
         "title_key": title_key(title_of(src, text)), "url": url_of(src), "hints": hints(src, text)}, indent=1))
     print("work dir:", out)
-    d = {"source": src.name, "sha256": sha_of(src), "words": sum(len(c.split()) for c in allc),
-         "chunks": [{"id": i, "words": len(c.split()), "quote": "", "gist": ""} for i, c in zip(ids, allc)], "elements": els}
+    d = {"source": src.name, "sha256": sha_of(src), "words": sum(ulen(c) for c in allc), "script": script_of(text),
+         "chunks": [{"id": i, "words": ulen(c), "quote": "", "gist": ""} for i, c in zip(ids, allc)], "elements": els}
     d["salt"] = secrets.token_hex(8)
     for e in els:
         e["anchors"] = [hashlib.sha256((d["salt"] + t).encode()).hexdigest()[:16] for t in e.pop("anchors_raw", [])]
     save(out, d)
     if a.visual and els: render_pages(out, d, str(src.resolve())); save(out, d)
-    print(f"{len(allc)} chunks ({prose} text + {len(tchunks)} table pages), {d['words']} words. Read chunks IN ORDER and mark each.")
+    print(f"{len(allc)} chunks ({prose} text + {len(tchunks)} table pages + {len(fchunks)} figure texts + {len(qchunks)} equation texts), {d['words']} words. Read and mark each.")
     print_elements(out, d)
     if els and not a.visual and any(e["kind"] != "table" for e in els):
         print("figures/equations: NOT READ until you run: render, open each image, then view. Notes must list them under 'Not read:'.")
@@ -611,7 +645,7 @@ def bundle_of(root: pathlib.Path) -> dict:
             if SECRET_LINE.search(ln): out.append(SECRET_LINE.sub("[REDACTED possible secret]", ln)); redacted.append(f"{rel}:{i}")
             else: out.append(ln)
         parts.append(f"=== {rel} ({len(lines)} lines) ===\n" + "\n".join(out).strip("\n"))
-    nwords = sum(len(x.split()) for x in parts)
+    nwords = sum(ulen(x) for x in parts)
     head = [f"[REPOSITORY {root.name}: {len(read)} files read, {nwords:,} words]", "files in reading order:"] + [f"  {rel}" for rel, _ in read[:600]] + ([f"  ... +{len(read) - 600} more"] if len(read) > 600 else [])
     if skipped: head += ["not read:"] + [f"  {k}: {len(v)}" for k, v in sorted(skipped.items())]
     if redacted: head += [f"possible secrets redacted from the text below: {len(redacted)} (values never shown)"]
@@ -746,7 +780,7 @@ def title_of(path: pathlib.Path, text: str) -> str:
         if len(ln.split()) >= 3 and not re.match(r"(?i)\s*(abstract|page|\d)", ln): return norm(ln)[:120]
     return path.stem
 
-def title_key(t: str) -> str: return " ".join(re.findall(r"[a-z0-9]+", t.lower())[:8])
+def title_key(t: str) -> str: return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", t).lower())[:8])
 
 def hints(path: pathlib.Path, text: str) -> dict:
     """Version evidence, each with WHERE it was found. Evidence only; the reader decides."""
@@ -861,7 +895,7 @@ def pdf_pages(path: pathlib.Path) -> list[str]:
 INK_PCT = float(os.environ.get("RR_INK_PCT", "2.0"))   # % of a page's area that is ink NOT under text
 MATH_FONT = re.compile(r"(?i)(CMMI|CMSY|CMEX|MSAM|MSBM|txsys|txmi|math|STIX|Symbol|euex|rsfs|eufm)")
 
-def anchor_tok(t: str) -> str: return re.sub(r"[^a-z0-9.\-]", "", t.lower()).strip(".-")
+def anchor_tok(t: str) -> str: return re.sub(r"[^\w.\-]", "", unicodedata.normalize("NFKC", t).lower()).strip(".-")
 
 def layout_data(path: pathlib.Path) -> list[dict]:
     """Per page: size, every word box, and ANCHORS = tokens from short, small-type lines (axis labels, chart values)."""
@@ -875,13 +909,14 @@ def layout_data(path: pathlib.Path) -> list[dict]:
                   re.findall(r'<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">(.*?)</word>', ln)]
             words += lw; lines.append(lw)
         med = sorted(q[3] - q[1] for q in words)[len(words) // 2] if words else 0
+        boxes = [(min(q[0] for q in lw), min(q[1] for q in lw), max(q[2] for q in lw), max(q[3] for q in lw), " ".join(q[4] for q in lw), len(lw)) for lw in lines if lw]
         anchors = set()
         for lw in lines:
             if 0 < len(lw) <= 4 and all((q[3] - q[1]) < 0.9 * med for q in lw):
                 for q in lw:
                     t = anchor_tok(q[4])
                     if len(t) >= 2 and (any(ch.isdigit() for ch in t) or len(t) >= 4): anchors.add(t)
-        out.append({"w": w, "h": h, "words": words, "anchors": sorted(anchors)})
+        out.append({"w": w, "h": h, "words": words, "anchors": sorted(anchors), "lines": boxes, "med": med})
     return out
 
 def ink_outside_text(path: pathlib.Path, pg: int, ld: dict, dpi: int = 50) -> float:
@@ -909,10 +944,11 @@ def page_has_math_font(path: pathlib.Path, pg: int) -> bool:
     return any(MATH_FONT.search(l.split()[0]) for l in f.splitlines()[2:] if l.split())
 
 INV_WARN: set = set()
+INV_LD: dict = {}
 
 def inventory(path: pathlib.Path) -> list[dict]:
     """Every table, figure, uncaptioned drawing and equation page. HEURISTICS: they can miss or over-flag."""
-    els, seen = [], set(); pages = pdf_pages(path); ld = layout_data(path)
+    els, seen = [], set(); pages = pdf_pages(path); ld = layout_data(path); INV_LD[str(path.resolve())] = ld
     for pg, text in enumerate(pages, 1):
         if not text.strip() or pg > len(ld): continue
         got_fig = False
@@ -936,6 +972,71 @@ def inventory(path: pathlib.Path) -> list[dict]:
 
 NEEDS = {"skipped": "a separate decision (skipped on purpose: secrets, generated or binary files, other documents)", "figure": "an image-viewing tool (vision model)", "equation": "an image-viewing tool, or a math OCR tool",
          "table": "an image-viewing tool (optional: confirms row/column alignment)"}
+
+
+def crop_text(path: pathlib.Path, pg: int, box) -> str:
+    """Layout-mode text of one rectangle of one page. Keeps rows and columns aligned (axis ticks, heatmap cells, stacked sub/superscripts)."""
+    x0, y0, x1, y1 = (int(v) for v in box)
+    r = run(["pdftotext", "-layout", "-f", str(pg), "-l", str(pg), "-x", str(max(x0, 0)), "-y", str(max(y0, 0)), "-W", str(max(x1 - x0, 1)), "-H", str(max(y1 - y0, 1)), str(path), "-"])
+    out = [re.sub(r"[ \t]{5,}", "    ", ln.rstrip()) for ln in r.stdout.splitlines() if ln.strip()]
+    return "\n".join(out)[:6000]
+
+def _merge_boxes(boxes, gap):
+    """Union boxes that overlap once each is grown by gap points."""
+    boxes = [list(b) for b in boxes]; changed = True
+    while changed:
+        changed = False
+        for i in range(len(boxes)):
+            for j in range(i + 1, len(boxes)):
+                a, b = boxes[i], boxes[j]
+                if a[0] - gap <= b[2] and b[0] - gap <= a[2] and a[1] - gap <= b[3] and b[1] - gap <= a[3]:
+                    boxes[i] = [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]; boxes.pop(j); changed = True; break
+            if changed: break
+    return boxes
+
+def figure_text_chunks(path: pathlib.Path, els: list[dict]) -> list[str]:
+    """For each figure: the text printed INSIDE it (axis labels, tick values, legends, data labels), read from the PDF's own text layer.
+    Heuristic: small-type short lines on a page, merged into regions, handed to the nearest caption. A raster image has no such text."""
+    ld = INV_LD.get(str(path.resolve())) or layout_data(path); out = []
+    for pg in sorted({e["page"] for e in els if e["kind"] == "figure"}):
+        L = ld[pg - 1]; med = L["med"] or 1
+        figlines = [b for b in L["lines"] if 0 < b[5] <= 4 and (b[3] - b[1]) < 0.9 * med and not re.match(r"(?i)^(figure|fig\.|table)\s*\d", b[4])]
+        regions = [r for r in _merge_boxes([b[:4] for b in figlines], max(10, med * 1.6)) if sum(1 for b in figlines if r[0] - 1 <= b[0] and b[2] <= r[2] + 1 and r[1] - 1 <= b[1] and b[3] <= r[3] + 1) >= 5]
+        caps = [(b[1], b[0], b[2], e) for e in els if e["kind"] == "figure" and e["page"] == pg for b in L["lines"] if re.match(rf"(?i)^(figure|fig\.)\s*{re.escape(e['label'].split()[-1])}\b", b[4])]
+        mine = {e["id"]: [] for e in els if e["kind"] == "figure" and e["page"] == pg}
+        for r in sorted(regions, key=lambda r: (r[1], r[0])):
+            cx = (r[0] + r[2]) / 2; same_col = [c4 for c4 in caps if c4[1] - 30 <= cx <= c4[2] + 30] or caps          # side-by-side figures: match the caption's column first
+            below = sorted((cy - r[3], e["id"]) for cy, x0, x1, e in same_col if cy >= r[3] - 2); above = sorted((r[1] - cy, e["id"]) for cy, x0, x1, e in same_col if cy < r[3] - 2)
+            owner = (below or above or [(0, next(iter(mine), None))])[0][1]
+            if owner: mine[owner].append(r)
+        for e in els:
+            if e["kind"] != "figure" or e["page"] != pg: continue
+            texts = [t for t in (crop_text(path, pg, (r[0] - 4, r[1] - 3, r[2] + 6, r[3] + 3)) for r in mine.get(e["id"], [])) if len(t.split()) >= 4]
+            if texts:
+                out.append(f"[FIGURE TEXT {e['label']}, page {pg}: only the text printed inside the figure (axis labels, tick values, legends, data labels), read from the PDF text layer. "
+                           f"The picture, shapes and trends are NOT in this text.]\n" + "\n--\n".join(texts))
+                e["chunk"] = f"f{len(out):03d}"
+    return out
+
+def equation_text_chunks(path: pathlib.Path, els: list[dict]) -> list[str]:
+    """For each equation page: the math lines and the lines around them, cropped to their own column, in layout mode (stacked fractions, subscripts and constraints stay on their own lines)."""
+    ld = INV_LD.get(str(path.resolve())) or layout_data(path); out = []
+    for e in els:
+        if e["kind"] != "equation": continue
+        L = ld[e["page"] - 1]; lh = max(L["med"], 6) * 1.25; pw = L["w"]
+        ismath = lambda b: is_math_line(b[4]) or len(MATH_ALNUM.findall(b[4])) >= 2 or re.fullmatch(r"\(\d{1,2}\)", b[4].strip()) is not None
+        mb = [b for b in L["lines"] if ismath(b)]
+        if not mb: continue
+        regions = []
+        for b in mb:
+            col = (0, pw) if (b[2] - b[0]) > pw * 0.6 or (b[0] < pw * 0.45 and b[2] > pw * 0.55) else ((0, pw / 2 + 4) if (b[0] + b[2]) / 2 < pw / 2 else (pw / 2 - 4, pw))
+            regions.append([col[0], b[1] - lh * 1.2, col[1], b[3] + lh * 1.2])
+        blocks = _merge_boxes(regions, 2); texts = [t for t in (crop_text(path, e["page"], r) for r in sorted(blocks, key=lambda r: (r[0] > pw / 2, r[1]))) if t.strip()]
+        if texts:
+            out.append(f"[EQUATION TEXT page {e['page']}: the math lines and the lines around them, cropped to their column, in layout mode. "
+                       f"Symbols, signs and fractions can still be wrong or missing. Check against a page image before relying on a formula.]\n" + "\n--\n".join(texts))
+            e["chunk"] = f"q{len(out):03d}"
+    return out
 
 def table_chunks(path: pathlib.Path, els: list[dict]) -> list[str]:
     """One layout-mode chunk per page that holds a table caption. Reading-order text scrambles table cells."""
@@ -964,6 +1065,12 @@ def render_pages(outdir, d, src: str):
         im.save(base.with_suffix(".png")); d["codes"][str(pg)] = hashlib.sha256((d["salt"] + code).encode()).hexdigest()
 
 def element_status(outdir, d, e) -> str:
+    if e["kind"] in ("figure", "equation") and e.get("chunk") and not e.get("viewed"):
+        c = next((c for c in d["chunks"] if c["id"] == e["chunk"]), None)
+        if c and c["quote"]:
+            return ("read as text (chunk " + c["id"] + "): labels and values only, not the picture" if e["kind"] == "figure"
+                    else "read as text (chunk " + c["id"] + "): layout mode, symbols may be wrong")
+        return "NOT READ (text chunk " + e["chunk"] + " pending)"
     if e["kind"] == "table":
         c = next((c for c in d["chunks"] if c["id"] == e.get("chunk")), None)
         if c and c["quote"]: return "read (layout chunk " + c["id"] + ")" + (", viewed" if e.get("viewed") else "")
@@ -980,7 +1087,7 @@ def print_elements(outdir, d, limit=12):
     if not els: return
     k = collections.Counter(e["kind"] for e in els); u = unread(outdir, d); un = collections.Counter(e["kind"] for e in u)
     print("elements: " + " | ".join(f"{kind}s {k[kind]} (NOT READ {un[kind]})" for kind in ("table", "figure", "equation", "skipped") if k[kind]))
-    rows = [e for e in u if e["kind"] != "table" or "skipped" in element_status(outdir, d, e)]     # pending table chunks are just unread chunks
+    rows = [e for e in u if "pending" not in element_status(outdir, d, e) and (e["kind"] != "table" or "skipped" in element_status(outdir, d, e))]     # pending chunks are just unread chunks
     for e in rows[:limit]: print(f"  NOT READ {e['id']} {e['label']} p{e['page']}: {element_status(outdir, d, e)[:110]}")
     if len(rows) > limit: print(f"  ... +{len(rows) - limit} more NOT READ: " + ", ".join(e["label"] for e in rows[limit:])[:400] + ". Name every one under 'Not read:' in the notes.")
     if any(e["kind"] == "equation" for e in els): print("  note: equations lose symbols, signs and fractions in text. Treat equation text as UNVERIFIED until viewed.")
@@ -990,10 +1097,13 @@ def limits_text(outdir, d) -> str:
     if not els: return ""
     by = collections.defaultdict(list)
     for e in u:
-        if e["kind"] == "table" and "skipped" not in element_status(outdir, d, e): continue     # pending chunk = just unread text, not a tool gap
+        st = element_status(outdir, d, e)
+        if "pending" in st or (e["kind"] == "table" and "skipped" not in st): continue     # pending chunk = just unread text, not a tool gap
         by[NEEDS[e["kind"]]].append(e)
     for need, es in by.items():
         out.append(f"- {len(es)} item(s) need {need}: " + ", ".join(f"{e['label']} (p{e['page']})" for e in es[:25]) + (" ..." if len(es) > 25 else ""))
+    part = [e for e in els if element_status(outdir, d, e).startswith("read as text")]
+    if part: out.append(f"- Partly read: {sum(e['kind'] == 'figure' for e in part)} figure(s) and {sum(e['kind'] == 'equation' for e in part)} equation page(s) were read as TEXT only: " + ", ".join(e["label"] for e in part[:25]) + ". Shapes, trends, colours and exact math structure need an image viewer.")
     if any(e["kind"] == "equation" for e in els): out.append("- Equation text may have lost symbols, signs and fractions. Unverified until viewed.")
     if any(e.get("uncaptioned") for e in els): out.append("- 'Visual pN' items are drawings found by ink detection, with no caption.")
     if any(e["kind"] == "figure" and e.get("viewed") and not e.get("anchored") for e in els): out.append("- Some viewed figures were checked by the code only (no printed labels to quote).")
@@ -1029,25 +1139,32 @@ def cmd_view(a):
     e["viewed"], e["gist"] = True, norm(a.gist); save(a.outdir, d); print(f"{e['id']} {e['label']} viewed" + ("" if e["anchored"] else " (code only: no printed labels to check)"))
 
 def tail_third(t: str) -> str:
-    w = norm(t).split(" ")
-    return " ".join(w[len(w) * 2 // 3:])
+    u = units(norm(t))
+    return join_units(u[len(u) * 2 // 3:])
 
 def squash(s: str) -> str:
     """Letters and digits only, lower case. PDF text joins or splits hyphenated words ('ecosystem-level' / 'ecosystemlevel'), so compare without them."""
-    return re.sub(r"[^a-z0-9]+", "", norm(s).lower())
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", norm(s)).lower())
 
-def clean_phrase(words: list[str], n: int = 8) -> str:
-    """The first run of n plain-prose words (letters only, no symbols or template junk) in the tail, so a quote is easy to copy and easy to match."""
+def clean_phrase(us: list[str], n: int = 8) -> str:
+    """The first run of plain prose in the tail (letters only, no symbols or template junk), so a quote is easy to copy and easy to match."""
+    cjk = bool(us) and sum(1 for u in us if re.match(rf"[{CJK}]", u)) / len(us) > 0.5
+    if cjk:
+        run = []
+        for u in us:
+            run = run + [u] if re.fullmatch(rf"[{CJK}]", u) else []
+            if len(run) >= 12: return "".join(run)
+        return ""
     core = lambda x: x.rstrip(".,;:")
-    ok = lambda x: re.fullmatch(r"[A-Za-z][A-Za-z'\u2019-]*[.,;:]?", x) is not None and (len(core(x)) >= 2 or core(x) in ("a", "A", "I"))
-    for i in range(len(words) - n + 1):
-        win = words[i:i + n]
+    ok = lambda x: re.fullmatch(r"[^\W\d_][\w'\u2019-]*[.,;:]?", x) is not None and (len(core(x)) >= 2 or core(x) in ("a", "A", "I"))
+    for i in range(len(us) - n + 1):
+        win = us[i:i + n]
         if all(ok(x) for x in win) and sum(len(core(x)) >= 3 for x in win) >= n - 3 and any(len(x) > 5 for x in win): return " ".join(win)
     return ""
 
 def tail_hint(t: str) -> str:
-    w = norm(t).split(" "); k = len(w) * 2 // 3; clean = clean_phrase(w[k:])
-    return f"the last third is words {k + 1}-{len(w)} of {len(w)}; it starts at: \"{' '.join(w[k:k + 8])}\"" + (f". A clean phrase you can quote: \"{clean}\"" if clean and clean != ' '.join(w[k:k + 8]) else "")
+    u = units(norm(t)); k = len(u) * 2 // 3; clean = clean_phrase(u[k:]); unit = "characters" if is_cjk(t) else "words"; head = join_units(u[k:k + (12 if is_cjk(t) else 8)])
+    return f"the last third is {unit} {k + 1}-{len(u)} of {len(u)}; it starts at: \"{head}\"" + (f". A clean phrase you can quote: \"{clean}\"" if clean and clean != head else "")
 
 def mark_one(outdir, d, cid, quote, gist, apply=True):
     """Return an error string, or None after recording. Caller saves."""
@@ -1055,12 +1172,14 @@ def mark_one(outdir, d, cid, quote, gist, apply=True):
     if not e: return f"no chunk {cid}"
     i = d["chunks"].index(e)
     q = norm(quote)
-    if any(squash(c["quote"]) == squash(q) for c in d["chunks"] if c is not e): return "this quote is already used for another chunk"
-    if len(q.split()) < MIN_QUOTE_WORDS: return f"quote under {MIN_QUOTE_WORDS} words"
+    need = 12 if is_cjk(q) else MIN_QUOTE_WORDS
+    if ulen(q) < need: return f"quote under {need} " + ("characters" if is_cjk(q) else "words")
+    if len(squash(q)) < 6: return "quote has too few letters or digits to prove anything"             # an empty match would pass anywhere
+    if any(c["quote"] and squash(c["quote"]) == squash(q) for c in d["chunks"] if c is not e): return "this quote is already used for another chunk"
     txt = chunk_text(outdir, cid)
     if squash(q) not in squash(tail_third(txt)):                           # case, hyphens and spacing may differ: the letters must match
         return f"quote is not from the LAST THIRD of this chunk ({tail_hint(txt)}). Copy 6+ words from there."
-    if len(norm(gist).split()) < 5: return "gist under 5 words"
+    if ulen(gist) < (10 if is_cjk(gist) else 5): return "gist too short (5 words, or 10 characters in Chinese or Japanese)"
     if apply: e["quote"], e["gist"] = q, norm(gist)
     return None
 
@@ -1099,14 +1218,14 @@ def cmd_status(a):
     if unread(a.outdir, d): print("full list of what was not read, and what each needs: rtplz limits <hash>")
     return not missing
 
-CITE = re.compile(r'>\s*"([^"]{20,})"\s*\(([ct]\d{3})\)')
-REF = re.compile(r"\(([ct]\d{3})\)")
+CITE = re.compile(r'>\s*"([^"]{20,})"\s*\(([ctfq]\d{3})\)')
+REF = re.compile(r"\(([ctfq]\d{3})\)")
 
 def cmd_verify(a):
     ok = cmd_status(a); d = load(a.outdir); ids = {c["id"] for c in d["chunks"]}; bad = []; warn = []
     text_ids = [c["id"] for c in d["chunks"] if c["id"].startswith("c")]; texts = {i: chunk_text(a.outdir, i) for i in ids}
-    clean = lambda t: norm(t).replace(",", "")
-    src = clean(" ".join(texts[i] for i in sorted(ids))); cited = set()
+    clean = lambda t: unicodedata.normalize("NFKC", norm(t)).replace(",", "")
+    chunk_nums = {i: numbers_in(texts[i]) for i in ids}; src_nums = set().union(*chunk_nums.values()) if chunk_nums else set(); cited = set()
     for n in a.notes:
         t = rtext(n)
         for q, cid in CITE.findall(t):
@@ -1122,14 +1241,13 @@ def cmd_verify(a):
         body_lines = re.split(r"(?i)\bnot read:", t)[0].splitlines()               # the 'Not read:' list is bookkeeping, not a claim
         for ln_no, ln in enumerate(body_lines, 1):
             refs = [r for r in REF.findall(ln) + [c for _, c in CITE.findall(ln)] if r in ids]
-            plain = clean(re.sub(r"\([ct]\d{3}\)|\[\[[^\]]*\]\]|\b[ct]\d{3}\b", " ", ln))
-            for num in sorted(set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?%?(?![\w])", plain))):
-                key = num.rstrip("%")
-                if len(key.replace(".", "")) < 2 or num in a.allow or key in a.allow: continue
-                if key not in src: bad.append(f"{n} line {ln_no}: number {num} is not in the source (derived? pass --allow {num}). Line: {ln.strip()[:80]}")
-                elif refs and not any(key in clean(texts[r]) for r in refs):
-                    where = [i for i in sorted(ids) if key in clean(texts[i])][:3]
-                    bad.append(f"{n} line {ln_no}: number {num} is not in the chunk(s) you cited ({', '.join(refs)}). It appears in: {', '.join(where)}. Line: {ln.strip()[:80]}")
+            plain = re.sub(r"\([ctfq]\d{3}\)|\[\[[^\]]*\]\]|\b[ctfq]\d{3}\b", " ", ln)
+            for key in sorted(numbers_in(plain)):
+                if key in a.allow or any(key == x.rstrip("%") for x in a.allow): continue
+                if key not in src_nums: bad.append(f"{n} line {ln_no}: number {key} is not in the source (derived? pass --allow {key}). Line: {ln.strip()[:80]}")
+                elif refs and not any(key in chunk_nums[r] for r in refs):
+                    where = [i for i in sorted(ids) if key in chunk_nums[i]][:3]
+                    bad.append(f"{n} line {ln_no}: number {key} is not in the chunk(s) you cited ({', '.join(refs)}). It appears in: {', '.join(where)}. Line: {ln.strip()[:80]}")
     if a.notes and len(text_ids) >= 6:                                          # long documents: models neglect the middle (arXiv 2410.23609), so check the notes span it
         thirds = [text_ids[i * len(text_ids) // 3:(i + 1) * len(text_ids) // 3] for i in range(3)]
         for name, grp in zip(("first", "middle", "last"), thirds):
@@ -1139,12 +1257,22 @@ def cmd_verify(a):
     if not ok or bad: sys.exit(1)
     print("VERIFIED: full coverage, every cited quote is verbatim" + (f", notes cite {len(cited & set(text_ids))} of {len(text_ids)} text chunks" if a.notes else ""))
 
+NUM_RX = re.compile(r"(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+
+def numbers_in(text: str) -> set[str]:
+    """Whole numbers in a text, after NFKC (full-width digits and percent signs become ASCII) and with thousands commas removed. 2 or more digits only."""
+    t = unicodedata.normalize("NFKC", norm(text)); t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t)
+    return {m for m in NUM_RX.findall(t) if len(m.replace(".", "")) >= 2}
+
 def keywords(texts: list[str], n=30):
+    """Frequent terms in any script. English stop words are removed. Chinese and Japanese have no spaces, so they use two-character terms."""
     cnt = collections.Counter()
     for t in texts:
-        w = [x for x in re.findall(r"[a-z][a-z\-]{2,}", t.lower())]
+        low = unicodedata.normalize("NFKC", t).lower()
+        w = re.findall(r"[^\W\d_][\w\-]{2,}", re.sub(rf"[{CJK}]+", " ", low))
         cnt.update(x for x in w if x not in STOP)
         cnt.update(f"{a} {b}" for a, b in zip(w, w[1:]) if a not in STOP and b not in STOP)
+        for run in re.findall(rf"[{CJK}]{{2,}}", low): cnt.update(run[i:i + 2] for i in range(len(run) - 1))
     return [k for k, v in cnt.most_common(400) if v >= 3][:n]
 
 def cmd_vault(a):
@@ -1165,7 +1293,10 @@ def cmd_vault(a):
 HELP = {
  "formats": """Formats: PDF, web page (URL or .html), DOCX, PPTX, ODT, EPUB, RTF, TXT, MD, CSV/TSV/XLSX (row by row, refused over 20,000 rows),
 code repository (a folder: secrets left out), EML/MBOX, chat export (.json), logs, OpenAPI/SQL/proto/GraphQL (an index first).
-Not read: images, audio, video (give a transcript), archives (unpack first), scans (OCR first).""",
+Not read: images, audio, video (give a transcript), archives (unpack first), scans (OCR first).
+Figures and equations: the text printed inside them is read as extra chunks (f001.., q001..): axis labels, tick values, heatmap cells, formulas in layout mode.
+The picture itself (shapes, trends) and exact math structure still need an image viewer. Raster images with no text layer stay NOT READ.
+Languages: Chinese, Japanese, Korean, Russian and other Unicode text work. One Chinese or Japanese character counts as one unit. See README "Languages".""",
  "quotes": """A quote proves you saw the END of a chunk. Take 6+ words from the last third. `next` prints where it starts.
 Case, hyphens, spaces and punctuation may differ from the page: PDF text joins and splits words. Do not paraphrase.
 Short last chunks are merged into the one before. A reference list at the end of a chunk is fine to quote from.""",
@@ -1190,6 +1321,9 @@ OS_HINTS = {
     "Linux": "Linux:   sudo apt install poppler-utils    (Fedora: sudo dnf install poppler-utils; Arch: sudo pacman -S poppler)",
 }
 
+def poppler_data_found() -> bool:
+    return any(pathlib.Path(d).exists() for d in ("/usr/share/poppler", "/usr/local/share/poppler", "/opt/homebrew/share/poppler", "/usr/share/poppler-data"))
+
 def cmd_doctor(a):
     need = {"pdftotext": "text extraction", "pdfinfo": "page counts and titles", "pdffonts": "equation detection", "pdftoppm": "page images"}
     bad = False
@@ -1199,6 +1333,7 @@ def cmd_doctor(a):
     for tool, why in need.items():
         path = shutil.which(tool); print(f"{'ok     ' if path else 'MISSING'} {tool:10} {why}" + (f"  [{path}]" if path else "")); 
         if not path: missing.append(tool)
+    print(f"{'ok     ' if poppler_data_found() else 'note   '} poppler-data  fonts and encodings for Chinese, Japanese and Korean PDFs" + ("" if poppler_data_found() else " (not found here: only needed if CJK characters come out missing; Linux: apt install poppler-data)"))
     try:
         import PIL; print(f"ok      Pillow {PIL.__version__}  (figure/equation page images, drawing detection)")
     except ImportError:
@@ -1239,7 +1374,7 @@ def main():
     x = s.add_parser("doctor", help="check Python, poppler and Pillow; print install steps"); x.set_defaults(f=cmd_doctor)
     x = s.add_parser("help", help="detail on demand: formats, quotes, notes, limits, troubleshooting"); x.add_argument("topic", nargs="?"); x.set_defaults(f=cmd_help)
     x = s.add_parser("install", help="install the skill (default: Claude Code, with the /rtplz command)"); x.add_argument("--agent", choices=["claude", *AGENT_DIRS], default="claude"); x.add_argument("--to", help="only write SKILL.md into <dir>/readthisplz/"); x.set_defaults(f=cmd_install)
-    x = s.add_parser("extract"); x.add_argument("file"); x.add_argument("outdir", nargs="?"); x.add_argument("--force", action="store_true"); x.add_argument("--layout", action="store_true", help="whole document in layout mode"); x.add_argument("--tables", choices=["read", "skip"], default="read"); x.add_argument("--visual", action="store_true", help="render figure/equation pages to PNG with a view code"); x.set_defaults(f=cmd_extract)
+    x = s.add_parser("extract"); x.add_argument("file"); x.add_argument("outdir", nargs="?"); x.add_argument("--force", action="store_true"); x.add_argument("--layout", action="store_true", help="whole document in layout mode"); x.add_argument("--tables", choices=["read", "skip"], default="read"); x.add_argument("--figure-text", choices=["on", "off"], default="on", help="read the text printed inside figures"); x.add_argument("--equation-text", choices=["on", "off"], default="on", help="read equations as layout text"); x.add_argument("--visual", action="store_true", help="render figure/equation pages to PNG with a view code"); x.set_defaults(f=cmd_extract)
     x = s.add_parser("limits"); x.add_argument("outdir", metavar="hash"); x.set_defaults(f=cmd_limits)
     x = s.add_parser("render"); x.add_argument("outdir", metavar="hash"); x.set_defaults(f=cmd_render)
     x = s.add_parser("view"); x.add_argument("outdir", metavar="hash"); x.add_argument("eid"); x.add_argument("--code", required=True); x.add_argument("--gist", required=True); x.set_defaults(f=cmd_view)
