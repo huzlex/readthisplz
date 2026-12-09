@@ -107,3 +107,18 @@ Yes: CSV, TSV and XLSX. Each sheet becomes a block with the row and column count
 
 **Why does it refuse a short web page or note?**
 The floor is 40 words for web pages and documents, and 200 for PDFs. A near-empty result usually means a page built by JavaScript, or a scan. Below the floor the tool refuses, so an agent cannot "summarise" nothing.
+
+**Can it read a code repository?**
+Yes. Give it the folder. It reads the files as one document, README and manifests first. It uses git's ignore rules, so `node_modules`, build output and your `.gitignore` entries are left out. Binary files, images, lock files and files over 1 MB are listed as NOT READ. A repo over 300,000 words is refused instead of cut.
+
+**Will it show my secrets to the agent?**
+It tries not to. Files such as `.env`, `*.pem`, `id_rsa` and `credentials.json` are never opened. Lines that look like keys, tokens or passwords are replaced with `[REDACTED possible secret]`, and only their `file:line` is listed. This is pattern matching: a secret in an unusual shape can slip through, and a harmless 64-hex value such as a transaction hash is removed. Do not rely on it as your only protection. Keep real secrets out of repos.
+
+**What about emails, chats and logs?**
+Emails (`.eml`, `.mbox`) are read in full, with attachments listed as NOT READ. Chat exports become one line per message. Logs are read as text. Anything over the word limit is refused.
+
+**What about OpenAPI files, SQL schemas and other technical documents?**
+They get an index on top: the endpoints, tables or definitions found, so the agent sees the shape first. Then the whole file follows. Importance order is: README and design notes, manifests, docs, source, config, tests.
+
+**Why are audio and video refused?**
+This tool reads text. It does not transcribe. Give it a transcript, or a text document that holds the link, and it will read that.

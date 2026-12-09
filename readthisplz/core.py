@@ -16,7 +16,7 @@
 """
 import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -146,9 +146,14 @@ def html_elements(p: pathlib.Path) -> list[dict]:
     return [{"id": "F01", "kind": "figure", "label": f"Images x{n}", "page": 0, "no_render": True}] if n else []
 
 def load_text(p: pathlib.Path) -> str:
+    if p.is_dir(): return bundle_cached(p)["text"]
     if p.suffix.lower() in (".html", ".htm"): return html_to_text(rtext(p))[1]
     if p.suffix.lower() in OFFICE: return doc_of(p)["text"]
     if p.suffix.lower() in (".csv", ".tsv"): return read_csv_file(p)
+    if p.suffix.lower() in (".json", ".jsonl"): return read_json_file(p)
+    if p.suffix.lower() in (".eml", ".mbox"): return email_of(p)["text"]
+    if p.suffix.lower() in (".sql", ".proto", ".graphql", ".gql", ".yaml", ".yml"):
+        t = rtext(p); idx = code_index(t, p.suffix.lower()); return (idx + "\n\n" + t) if idx else t
     if p.suffix.lower() == ".pdf":
         r = run(["pdftotext"] + (["-layout"] if LAYOUT else []) + [str(p), "-"])
         if r.returncode: sys.exit(f"pdftotext failed: {r.stderr[:200]}")
@@ -192,10 +197,12 @@ def chunk_text(o, cid): return rtext(pathlib.Path(o) / "chunks" / f"{cid}.txt")
 def cmd_extract(a):
     global LAYOUT
     LAYOUT = a.layout
-    src = find_file(a.file); text = load_text(src)
+    src = find_file(a.file, allow_dir=True); text = load_text(src)
     out = pathlib.Path(a.outdir) if a.outdir else CACHE / sha_of(src)[:16]
     if (out / "ledger.json").exists() and not a.force:
         sys.exit(f"CACHED at {out}. Same bytes already extracted. Use recall, or --force to redo.")
+    if len(text.split()) > MAX_WORDS:
+        sys.exit(f"REFUSE: {src.name} has {len(text.split()):,} words (limit {MAX_WORDS:,}, about {int(MAX_WORDS * 1.3):,} tokens). A partial read would fake coverage. Split it, search it with a tool, or raise RR_MAX_WORDS on purpose.")
     floor = 200 if src.suffix.lower() == ".pdf" else 40
     if len(text.split()) < floor:
         sys.exit(f"REFUSE: under {floor} words extracted. A scanned PDF needs OCR first. A web page built by JavaScript needs a saved, rendered copy. Do not summarise.")
@@ -211,8 +218,11 @@ def cmd_extract(a):
             warn.append(f"only {len(text.split())/int(m.group(1)):.0f} words/page over {m.group(1)} pages: text may be missing (images, scans, tables). Check before trusting coverage.")
     for w in warn: print("WARN", w)
     chunks = chunk(text); prose = len(chunks); els = []; tchunks = []
+    if src.is_dir(): els = bundle_cached(src)["elements"]
     if src.suffix.lower() in OFFICE: els = doc_elements(src)
     if src.suffix.lower() in (".html", ".htm"): els = html_elements(src)
+    if src.suffix.lower() in (".eml", ".mbox") and email_of(src)["attachments"]:
+        els = [{"id": "F01", "kind": "figure", "label": f"Attachments x{email_of(src)['attachments']}", "page": 0, "no_render": True}]
     if src.suffix.lower() == ".pdf":
         els = inventory(src)
         for w in sorted(INV_WARN): print("WARN", w)
@@ -227,7 +237,7 @@ def cmd_extract(a):
     wtext(out / "meta.json", json.dumps({"source": str(src.resolve()), "sha256": sha_of(src), "title": title_of(src, text),
         "title_key": title_key(title_of(src, text)), "url": url_of(src), "hints": hints(src, text)}, indent=1))
     print("work dir:", out)
-    d = {"source": src.name, "sha256": hashlib.sha256(src.read_bytes()).hexdigest(), "words": sum(len(c.split()) for c in allc),
+    d = {"source": src.name, "sha256": sha_of(src), "words": sum(len(c.split()) for c in allc),
          "chunks": [{"id": i, "words": len(c.split()), "quote": "", "gist": ""} for i, c in zip(ids, allc)], "elements": els}
     d["salt"] = secrets.token_hex(8)
     for e in els:
@@ -241,7 +251,16 @@ def cmd_extract(a):
 
 
 CACHE = pathlib.Path(os.environ.get("RR_CACHE", pathlib.Path.home() / ".claude" / "readthisplz-cache"))
-EXTS = {".pdf", ".txt", ".md", ".html", ".htm", ".docx", ".pptx", ".odt", ".epub", ".rtf", ".csv", ".tsv", ".xlsx"}
+MAX_WORDS = int(os.environ.get("RR_MAX_WORDS", "300000"))   # about 400k tokens. Over this the tool REFUSES: a partial read would fake coverage.
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".ico", ".svg"}
+AV_EXTS = {".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac", ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}
+ARCHIVE_EXTS = {".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".bz2", ".xz"}
+TEXTY = {".txt", ".md", ".log", ".out", ".sql", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".xml", ".graphql", ".gql", ".proto", ".jsonl", ".json",
+         ".eml", ".mbox", ".py", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".rb", ".php",
+         ".swift", ".sh", ".bash", ".zsh", ".ps1", ".bat", ".css", ".scss", ".tf", ".lua", ".r", ".scala", ".gradle", ".mk", ".rst", ".tex", ".org", ".vue", ".svelte"}
+
+SCAN_EXTS = {".pdf", ".html", ".htm", ".docx", ".pptx", ".odt", ".epub", ".rtf", ".csv", ".tsv", ".xlsx", ".txt", ".md", ".eml", ".mbox"}   # scan lists documents, not source files
+EXTS = {".pdf", ".html", ".htm", ".docx", ".pptx", ".odt", ".epub", ".rtf", ".csv", ".tsv", ".xlsx"} | TEXTY
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
 SEARCH_ROOTS = ["~/Downloads", "~/Documents", "~/Desktop"]
@@ -439,11 +458,186 @@ def read_xlsx(p: pathlib.Path) -> dict:
         meta = _meta(z, "docProps/core.xml")
     return {"text": "\n\n".join(parts), "title": norm(meta.get("title", "")), "images": media + charts, "meta": meta}
 
+# ---------------------------------------------------------------- email, chat exports, logs, API and database documents
+def refuse_if_not_readable(p: pathlib.Path):
+    sx = p.suffix.lower()
+    if sx in IMAGE_EXTS: sys.exit(f"REFUSE: {p.name} is an image. This tool reads text. Open it with an agent that can look at images, and mention it in your notes as 'Not read'.")
+    if sx in AV_EXTS: sys.exit(f"REFUSE: {p.name} is audio or video. This tool does not transcribe. Give it a transcript, or a text document that holds the link, and read that.")
+    if sx in ARCHIVE_EXTS: sys.exit(f"REFUSE: {p.name} is an archive. Unpack it into a folder first, then read the folder.")
+    if sx not in EXTS:
+        try: head = p.read_bytes()[:4096]
+        except OSError: return
+        if b"\x00" in head: sys.exit(f"REFUSE: {p.name} looks like a binary file, not text.")
+
+def render_json_value(v, depth=0) -> str:
+    return json.dumps(v, indent=1, ensure_ascii=False, default=str)
+
+def _msg_text(t) -> str:
+    if isinstance(t, str): return t
+    if isinstance(t, list): return "".join(x if isinstance(x, str) else str(x.get("text", "")) for x in t if isinstance(x, (str, dict)))
+    return str(t or "")
+
+def openapi_index(spec: dict) -> str:
+    rows = []
+    for path, item in sorted((spec.get("paths") or {}).items()):
+        for m, op in (item or {}).items():
+            if m.lower() in ("get", "post", "put", "delete", "patch", "head", "options") and isinstance(op, dict):
+                rows.append(f"{m.upper():6} {path}  | {norm(str(op.get('summary') or op.get('operationId') or ''))[:80]}  | tags: {','.join(op.get('tags', [])[:3])}")
+    schemas = list(((spec.get("components") or {}).get("schemas") or spec.get("definitions") or {}))
+    head = f"[API INDEX: {(spec.get('info') or {}).get('title', 'untitled')} {(spec.get('info') or {}).get('version', '')} | {len(rows)} operations, {len(schemas)} schemas]"
+    return "\n".join([head] + rows[:400] + ([f"... +{len(rows) - 400} more operations"] if len(rows) > 400 else []) + (["schemas: " + ", ".join(schemas[:80])] if schemas else []))
+
+def read_json_file(p: pathlib.Path) -> str:
+    raw = rtext(p)
+    if p.suffix.lower() == ".jsonl":
+        out = []
+        for i, ln in enumerate(raw.splitlines(), 1):
+            if ln.strip():
+                try: out.append(f"[{i}] " + json.dumps(json.loads(ln), ensure_ascii=False))
+                except ValueError: out.append(f"[{i}] {ln}")
+        return "\n".join(out)
+    try: v = json.loads(raw)
+    except ValueError: return raw
+    if isinstance(v, dict) and ("openapi" in v or "swagger" in v): return openapi_index(v) + "\n\n" + render_json_value(v)
+    if isinstance(v, dict) and isinstance(v.get("messages"), list):                       # Telegram-style export
+        lines = [f"[CHAT EXPORT: {v.get('name', p.stem)} | {len(v['messages'])} messages]"]
+        lines += [f"{m.get('date', '')} {m.get('from', m.get('actor', ''))}: {_msg_text(m.get('text'))}".strip() for m in v["messages"] if isinstance(m, dict)]
+        return "\n".join(lines)
+    if isinstance(v, list) and v and all(isinstance(m, dict) and ("text" in m) and ("user" in m or "ts" in m or "from" in m) for m in v[:5]):   # Slack-style day file
+        return "\n".join([f"[CHAT EXPORT: {p.stem} | {len(v)} messages]"] + [f"{m.get('ts', '')} {m.get('user_name') or m.get('user') or m.get('from', '')}: {_msg_text(m.get('text'))}" for m in v if isinstance(m, dict)])
+    return render_json_value(v)
+
+def _email_body(msg) -> str:
+    part = msg.get_body(preferencelist=("plain", "html"))
+    if part is None: return ""
+    try: txt = part.get_content()
+    except Exception: txt = ""
+    return html_to_text(txt)[1] if part.get_content_type() == "text/html" else txt.strip()
+
+def render_email(msg, label: str = "") -> tuple[str, int]:
+    atts = [a.get_filename() or "unnamed" for a in msg.iter_attachments()]
+    head = "\n".join(f"{k}: {norm(str(msg.get(k, '')))}" for k in ("From", "To", "Cc", "Date", "Subject") if msg.get(k))
+    body = _email_body(msg)
+    return f"{label}{head}\n\n{body}" + (f"\n\n[ATTACHMENTS NOT READ: {', '.join(atts)}]" if atts else ""), len(atts)
+
+def read_email(p: pathlib.Path) -> dict:
+    import email, email.policy, mailbox
+    if p.suffix.lower() == ".eml":
+        text, n = render_email(email.message_from_bytes(p.read_bytes(), policy=email.policy.default)); return {"text": text, "attachments": n, "messages": 1}
+    box = mailbox.mbox(str(p)); parts, n, k = [], 0, 0
+    for i, m in enumerate(box, 1):
+        if i > 5000: sys.exit(f"REFUSE: {p.name} holds more than 5,000 messages. Export a smaller range.")
+        msg = email.message_from_bytes(m.as_bytes(), policy=email.policy.default); t, na = render_email(msg, f"=== message {i} ===\n"); parts.append(t); n += na; k = i
+    return {"text": "\n\n".join(parts), "attachments": n, "messages": k}
+
+def code_index(text: str, sx: str) -> str:
+    """A short index on top of schema / API definition files: what is defined, so the reader knows the shape before the detail."""
+    if sx == ".sql":
+        names = re.findall(r"(?is)create\s+(?:or\s+replace\s+)?(table|view|index|function|trigger|type)\s+(?:if\s+not\s+exists\s+)?([\w.\"`]+)", text)
+        return f"[SCHEMA INDEX: {len(names)} objects] " + "; ".join(f"{k.lower()} {n}" for k, n in names[:150]) if names else ""
+    if sx == ".proto":
+        d = re.findall(r"(?m)^\s*(message|service|enum|rpc)\s+(\w+)", text); return f"[PROTO INDEX: {len(d)} definitions] " + "; ".join(f"{k} {n}" for k, n in d[:150]) if d else ""
+    if sx in (".graphql", ".gql"):
+        d = re.findall(r"(?m)^\s*(type|input|enum|interface|union|scalar|query|mutation|subscription)\s+(\w+)", text); return f"[GRAPHQL INDEX: {len(d)} definitions] " + "; ".join(f"{k} {n}" for k, n in d[:150]) if d else ""
+    if sx in (".yaml", ".yml") and re.match(r"(?m)^\s*(openapi|swagger)\s*:", text):
+        rows, path, in_paths = [], None, False
+        for ln in text.split("\n"):
+            if re.match(r"^\S", ln): in_paths = ln.startswith("paths:"); path = None; continue
+            if not in_paths: continue
+            m = re.match(r"^ {1,4}(/[^\s:]*):\s*$", ln) or re.match(r"^ {1,4}['\"](/[^'\"]*)['\"]:\s*$", ln)
+            if m: path = m.group(1); continue
+            m = re.match(r"^\s+(get|post|put|delete|patch|head|options):\s*$", ln)
+            if m and path: rows.append(f"{m.group(1).upper()} {path}")
+        return f"[API INDEX (yaml): {len(rows)} operations]\n" + "\n".join(rows[:400]) if rows else ""
+    return ""
+
+# ---------------------------------------------------------------- code repositories: a folder is read as ONE document
+REPO_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "env", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build", "target",
+                  ".next", ".nuxt", ".cache", "coverage", ".idea", ".vscode", "vendor", "site-packages", ".gradle", ".terraform"}
+LOCK_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "cargo.lock", "gemfile.lock", "composer.lock", "go.sum", "uv.lock", "pipfile.lock", "bun.lockb"}
+NAMED_TEXT = {"makefile", "dockerfile", "license", "readme", "procfile", "gemfile", "rakefile", "jenkinsfile", "codeowners", "authors", "changelog"}
+SECRET_FILE = re.compile(r"(?i)(^\.env($|\.)|\.pem$|\.key$|\.p12$|\.pfx$|^id_rsa|^id_ed25519|\.keystore$|^credentials|^secrets?\.(json|ya?ml|txt|toml)$|^\.npmrc$|^\.pypirc$|\.kdbx$)")
+SECRET_LINE = re.compile(r"(?i)(sk-ant-[A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{30,}|\bAKIA[0-9A-Z]{16}\b|\bxox[bp]-[A-Za-z0-9-]{10,}|\b\d{8,10}:AA[A-Za-z0-9_-]{30,}"
+                         r"|-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:api[_-]?key|secret|token|passwd|password|private[_-]?key)\w*\s*[:=]\s*['\"][^'\"\s]{16,}['\"]|\b0x[0-9a-fA-F]{64}\b)")
+MANIFESTS = {"pyproject.toml", "setup.py", "setup.cfg", "package.json", "go.mod", "cargo.toml", "pom.xml", "build.gradle", "makefile", "dockerfile", "docker-compose.yml", "docker-compose.yaml", "requirements.txt", "gemfile", "composer.json"}
+FILE_MAX = 1024 * 1024
+
+def repo_files(root: pathlib.Path) -> list[str]:
+    """Relative paths. Uses git's own ignore rules when the folder is a git repo; otherwise a walk with sane skips."""
+    if (root / ".git").exists() and shutil.which("git"):
+        r = subprocess.run(["git", "-C", str(root), "ls-files", "-co", "--exclude-standard", "-z"], capture_output=True)
+        if r.returncode == 0: return sorted(x for x in r.stdout.decode("utf-8", "replace").split("\0") if x)
+    out = []
+    for dp, dn, fn in os.walk(root):
+        dn[:] = sorted(d for d in dn if d not in REPO_SKIP_DIRS)
+        out += [str(pathlib.Path(dp, f).relative_to(root)).replace(os.sep, "/") for f in fn]
+    return sorted(out)
+
+def _tier(rel: str) -> int:
+    low = rel.lower(); base = low.rsplit("/", 1)[-1]
+    if base.startswith(("readme", "contributing", "architecture", "claude.md", "agents.md", "design")): return 0
+    if base in MANIFESTS or base.startswith("requirements"): return 1
+    if "/test" in "/" + low or base.startswith("test_") or base.endswith(("_test.go", "_test.py")) or ".test." in base or ".spec." in base: return 5
+    if low.startswith(("docs/", "doc/")) or base.endswith((".md", ".rst", ".txt")): return 2
+    if base.endswith((".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".json", ".xml")): return 4
+    return 3
+
+def bundle_of(root: pathlib.Path) -> dict:
+    """{'text','sha','elements','files'}: every readable text file in the folder, in order of importance, secrets left out."""
+    root = root.resolve(); files = repo_files(root); read, skipped = [], collections.defaultdict(list); redacted = []; parts = []
+    for rel in files:
+        pth = root / rel; low = rel.lower(); base = low.rsplit("/", 1)[-1]; sx = pathlib.Path(base).suffix
+        if any(seg in REPO_SKIP_DIRS for seg in rel.split("/")[:-1]): skipped["Dependency, build or cache folders"].append(rel); continue
+        if not pth.is_file(): continue
+        if SECRET_FILE.search(base): skipped["Secret-looking files (skipped on purpose)"].append(rel); continue
+        if base in LOCK_FILES or base.endswith(".min.js") or base.endswith(".min.css") or base.endswith(".map"): skipped["Generated files (lock, minified, map)"].append(rel); continue
+        if sx in IMAGE_EXTS: skipped["Images"].append(rel); continue
+        if sx in AV_EXTS or sx in ARCHIVE_EXTS: skipped["Audio, video and archives"].append(rel); continue
+        if sx in (".pdf", ".docx", ".pptx", ".odt", ".epub", ".xlsx", ".rtf"): skipped["Documents inside the repo (read each with rtplz)"].append(rel); continue
+        if not (sx in TEXTY or sx in (".csv", ".tsv") or base in NAMED_TEXT or sx == ""): skipped["Other or binary files"].append(rel); continue
+        try: size = pth.stat().st_size
+        except OSError: continue
+        if size > FILE_MAX: skipped["Files over 1 MB"].append(rel); continue
+        data = pth.read_bytes()
+        if b"\x00" in data[:4096]: skipped["Other or binary files"].append(rel); continue
+        read.append((rel, data))
+    read.sort(key=lambda x: (_tier(x[0]), x[0]))
+    h = hashlib.sha256()
+    for rel, data in sorted(read): h.update(rel.encode() + b"\0" + hashlib.sha256(data).digest())
+    for k in sorted(skipped): h.update(k.encode() + b"\0" + "\0".join(sorted(skipped[k])).encode())
+    for rel, data in read:
+        txt = data.decode("utf-8", "replace").replace("\r\n", "\n"); lines = txt.split("\n"); out = []
+        for i, ln in enumerate(lines, 1):
+            if SECRET_LINE.search(ln): out.append(SECRET_LINE.sub("[REDACTED possible secret]", ln)); redacted.append(f"{rel}:{i}")
+            else: out.append(ln)
+        parts.append(f"=== {rel} ({len(lines)} lines) ===\n" + "\n".join(out).strip("\n"))
+    nwords = sum(len(x.split()) for x in parts)
+    head = [f"[REPOSITORY {root.name}: {len(read)} files read, {nwords:,} words]", "files in reading order:"] + [f"  {rel}" for rel, _ in read[:600]] + ([f"  ... +{len(read) - 600} more"] if len(read) > 600 else [])
+    if skipped: head += ["not read:"] + [f"  {k}: {len(v)}" for k, v in sorted(skipped.items())]
+    if redacted: head += [f"possible secrets redacted from the text below: {len(redacted)} (values never shown)"]
+    els = []; n = 0
+    for k, v in sorted(skipped.items()):
+        n += 1; els.append({"id": f"S{n:02d}", "kind": "figure" if k == "Images" else "skipped", "label": f"{k} x{len(v)}", "page": 0, "no_render": True, "why": "skipped on purpose; first items: " + ", ".join(v[:5])})
+    if redacted: n += 1; els.append({"id": f"S{n:02d}", "kind": "skipped", "label": f"Possible secrets redacted x{len(redacted)}", "page": 0, "no_render": True, "why": "values removed so they never reach the agent; at " + ", ".join(redacted[:8])})
+    return {"text": "\n".join(head) + "\n\n" + "\n\n".join(parts), "sha": h.hexdigest(), "elements": els, "files": len(read)}
+
+_BUNDLE_CACHE: dict = {}
+def bundle_cached(root: pathlib.Path) -> dict:
+    k = str(root.resolve())
+    if k not in _BUNDLE_CACHE: _BUNDLE_CACHE[k] = bundle_of(root)
+    return _BUNDLE_CACHE[k]
+
 _DOC_CACHE: dict = {}
 def doc_of(p: pathlib.Path) -> dict:
     k = (str(p.resolve()), p.stat().st_mtime_ns)
     if k not in _DOC_CACHE: _DOC_CACHE[k] = read_document(p)
     return _DOC_CACHE[k]
+
+_EMAIL_CACHE: dict = {}
+def email_of(p: pathlib.Path) -> dict:
+    k = (str(p.resolve()), p.stat().st_mtime_ns)
+    if k not in _EMAIL_CACHE: _EMAIL_CACHE[k] = read_email(p)
+    return _EMAIL_CACHE[k]
 
 def doc_elements(p: pathlib.Path) -> list[dict]:
     n = len(doc_of(p)["images"])
@@ -496,11 +690,12 @@ def url_of(p: pathlib.Path) -> str:
     f = p.with_suffix(p.suffix + ".url")
     return rtext(f).strip() if f.exists() else ""
 
-def find_file(arg: str) -> pathlib.Path:
+def find_file(arg: str, allow_dir: bool = False) -> pathlib.Path:
     """'name', 'name.pdf' or a path. No extension needed. One match -> use it. Many -> refuse and list."""
     if is_url(arg): return fetch_url(arg)
     p = pathlib.Path(arg).expanduser()
-    if p.is_file(): return p
+    if allow_dir and p.is_dir(): return p
+    if p.is_file(): refuse_if_not_readable(p); return p
     for e in sorted(EXTS):
         if p.with_name(p.name + e).is_file(): return p.with_name(p.name + e)
     want = p.name.lower(); stem = pathlib.Path(want).stem if pathlib.Path(want).suffix in EXTS else want
@@ -523,7 +718,7 @@ def find_file(arg: str) -> pathlib.Path:
         if hits: sys.exit(f"REFUSE: {len(hits)} files match '{arg}'. Ask the user which one:\n" + "\n".join(f"  {h}" for h in hits[:10]))
     sys.exit(f"REFUSE: no file matching '{arg}' in the current folder, Downloads, Documents or Desktop. Give a path.")
 
-def sha_of(p: pathlib.Path) -> str: return hashlib.sha256(p.read_bytes()).hexdigest()
+def sha_of(p: pathlib.Path) -> str: return bundle_cached(p)["sha"] if p.is_dir() else hashlib.sha256(p.read_bytes()).hexdigest()
 
 def resolve(arg: str) -> str:
     """A work dir path, or a hash prefix of a cache entry."""
@@ -539,6 +734,7 @@ DATE = re.compile(r"\b(\d{4}[-_.]\d{2}[-_.]\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|
 IDS = re.compile(r"(?i)(arXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?|SSRN[^\n]{0,30}?\d{6,8}|10\.\d{4,9}/[^\s)\]]+)")
 
 def title_of(path: pathlib.Path, text: str) -> str:
+    if path.is_dir(): return path.resolve().name
     if path.suffix.lower() in OFFICE and len(doc_of(path)["title"].split()) >= 2: return doc_of(path)["title"][:120]
     if path.suffix.lower() in (".html", ".htm"):
         t = html_to_text(rtext(path))[0]
@@ -596,7 +792,7 @@ def describe(m: dict) -> str:
     return "; ".join(bits)
 
 def cmd_check(a):
-    f = find_file(a.file); sha = sha_of(f); text = load_text(f); t = title_of(f, text); key = title_key(t)
+    f = find_file(a.file, allow_dir=True); sha = sha_of(f); text = load_text(f); t = title_of(f, text); key = title_key(t)
     d = CACHE / sha[:16]; m, led = entry_meta(d)
     print(f"title: {t}\nversion evidence: {describe({'hints': hints(f, text)})}")
     if led:
@@ -611,8 +807,10 @@ def cmd_check(a):
 
 def cmd_scan(a):
     root = pathlib.Path(a.folder); groups = collections.defaultdict(list)
-    files = [p for p in sorted(root.rglob("*")) if p.is_file() and p.suffix.lower() in EXTS and ".git" not in p.parts
-             and CACHE.resolve() not in p.resolve().parents]
+    repos = sorted({g.parent for g in root.rglob(".git")}) if root.is_dir() else []
+    files = [p for p in sorted(root.rglob("*")) if p.is_file() and p.suffix.lower() in SCAN_EXTS and ".git" not in p.parts
+             and CACHE.resolve() not in p.resolve().parents and not any(r in p.parents for r in repos)]
+    for r in repos: print(f"[REPO ] {r.relative_to(root) if r != root else '.'}  | read it as one unit: rtplz extract <folder>")
     for p in files[: a.max]:
         text = load_text(p); sha = sha_of(p); t = title_of(p, text)
         m, led = entry_meta(CACHE / sha[:16])
@@ -736,7 +934,7 @@ def inventory(path: pathlib.Path) -> list[dict]:
     for e in els: n[e["kind"]] += 1; e["id"] = f"{pref[e['kind']]}{n[e['kind']]:02d}"
     return els
 
-NEEDS = {"figure": "an image-viewing tool (vision model)", "equation": "an image-viewing tool, or a math OCR tool",
+NEEDS = {"skipped": "a separate decision (skipped on purpose: secrets, generated or binary files, other documents)", "figure": "an image-viewing tool (vision model)", "equation": "an image-viewing tool, or a math OCR tool",
          "table": "an image-viewing tool (optional: confirms row/column alignment)"}
 
 def table_chunks(path: pathlib.Path, els: list[dict]) -> list[str]:
@@ -771,7 +969,7 @@ def element_status(outdir, d, e) -> str:
         if c and c["quote"]: return "read (layout chunk " + c["id"] + ")" + (", viewed" if e.get("viewed") else "")
         return "NOT READ (table chunk " + (e.get("chunk") or "skipped by --tables skip") + ")"
     if e.get("viewed"): return "viewed"
-    if e.get("no_render"): return "NOT READ (embedded images are not rendered for this file type: open the file itself to see them)"
+    if e.get("no_render"): return "NOT READ (" + e.get("why", "embedded images are not rendered for this file type: open the file itself to see them") + ")"
     img = pathlib.Path(outdir) / "figures" / f"p{e['page']:02d}.png"
     return f"NOT READ (image ready: {img}; view it, then run view)" if img.exists() else "NOT READ (not rendered; run render)"
 
@@ -781,7 +979,7 @@ def print_elements(outdir, d, limit=12):
     els = d.get("elements", [])
     if not els: return
     k = collections.Counter(e["kind"] for e in els); u = unread(outdir, d); un = collections.Counter(e["kind"] for e in u)
-    print("elements: " + " | ".join(f"{kind}s {k[kind]} (NOT READ {un[kind]})" for kind in ("table", "figure", "equation") if k[kind]))
+    print("elements: " + " | ".join(f"{kind}s {k[kind]} (NOT READ {un[kind]})" for kind in ("table", "figure", "equation", "skipped") if k[kind]))
     rows = [e for e in u if e["kind"] != "table" or "skipped" in element_status(outdir, d, e)]     # pending table chunks are just unread chunks
     for e in rows[:limit]: print(f"  NOT READ {e['id']} {e['label']} p{e['page']}: {element_status(outdir, d, e)}")
     if len(rows) > limit: print(f"  ... +{len(rows) - limit} more NOT READ (all of them must be named under 'Not read:' in the notes)")

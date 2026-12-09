@@ -90,7 +90,13 @@ If several files match, it lists them and asks. It never guesses.
 | **RTF** | Text, with accents and quotes decoded. Formatting is dropped. | Tables, images |
 | **CSV, TSV** | One `[DATASET name: R rows x C columns]` block: column names, then every row as `a \| b \| c`. Delimiter detected. UTF-8 or Windows-1252. | Files over 20,000 rows are refused, not cut. |
 | **XLSX** | One dataset block per sheet, hidden sheets flagged. Sparse cells keep their column. Formulas show their stored value. | Charts and images (counted as "Charts/images xN", NOT READ). Dates are shown as stored numbers. |
-| **TXT, MD** | As is | |
+| **Code repository** (a folder) | One document: README and manifests first, then docs, source, config, tests. Uses git's ignore rules. Every file gets a `=== path (N lines) ===` header. | Secret files and secret values (removed on purpose), lock files, binaries, images, files over 1 MB |
+| **Email** (`.eml`, `.mbox`) | Headers (From, To, Date, Subject) and body for every message | Attachments (named, NOT READ) |
+| **Chat exports** (Telegram, Slack-style `.json`, WhatsApp `.txt`) | One line per message: time, sender, text | Media files |
+| **Logs** (`.log`, `.out`, `.jsonl`) | Read as text, up to the word limit | Anything over the limit is refused, not cut |
+| **API and database documents** | OpenAPI (JSON or YAML) gets an endpoint index first, then the full spec. SQL, proto and GraphQL get a list of what they define. | |
+| **Images, audio, video, archives** | Refused with advice. Images: view them with an agent that can, and list them as NOT READ. Audio and video: give it a transcript, or a text document that holds the link. Archives: unpack first. | |
+| **TXT, MD, and source files** | As is | |
 
 A URL is downloaded once into the cache folder (`_web`). Requests to `arxiv.org` are spaced 15 seconds apart, as its `robots.txt` asks, even across separate runs. `rtplz check <url>` downloads it again, so a changed page shows up as new content. Only `http` and `https` are fetched, up to 60 MB. Old `.doc`, `.ppt` and `.xls` files are not supported: save them as DOCX, PPTX, XLSX or PDF first. The row limit protects your token bill and the coverage claim. A partial read of a data set would pretend to be a full one. To change it on purpose, set `RR_MAX_ROWS`.
 
@@ -178,7 +184,8 @@ These are not fixed, and the tool does not hide them.
 8. **A wrong row passes.** The number check tests that a number is in the source, not that it sits in the right row. Viewing the table page is the only mitigation.
 9. **A first read costs the full tokens of the paper.** The saving comes from `recall` afterwards.
 10. **Web pages are fetched as a plain browser request would.** Pages behind a login or paywall, and pages built by JavaScript, give little or no text. The tool refuses under 40 words for web pages and documents, and under 200 for PDFs. The fetch does not consult `robots.txt`: it reads only the one address you give it.
-11. **Data sets are text, not analysis.** The tool makes an agent read every row. It does not compute statistics, and a model reading 20,000 rows can still miss a pattern. Use a data tool for that. XLSX dates appear as serial numbers, and formulas appear as their last stored value.
+11. **Repositories are read, not understood.** The tool makes an agent read every readable file in order. It does not build a map or resolve imports. Use a map tool for navigation. Secret redaction is aggressive on purpose: any 64-hex value (a private key looks exactly like a transaction hash) and any `password = "..."` style assignment is removed. Files over 1 MB are listed as NOT READ. A repo over 300,000 words (about 400k tokens, set `RR_MAX_WORDS`) is refused.
+11a. **Data sets are text, not analysis.** The tool makes an agent read every row. It does not compute statistics, and a model reading 20,000 rows can still miss a pattern. Use a data tool for that. XLSX dates appear as serial numbers, and formulas appear as their last stored value.
 12. **Documents have no page numbers.** Images inside DOCX, PPTX, ODT and EPUB are listed as NOT READ and cannot be viewed through this tool. Open the file to see them.
 13. **Used by hand only on Linux, in Claude Code**, on two text PDFs from arXiv: 2608.22237 ("Read Less, Solve More") and 2607.12161 ("Token Reduction Is Not Cost Reduction"). Not used by hand on macOS, Windows, other agents, scanned files, non-English PDFs or right-to-left layouts.
 
