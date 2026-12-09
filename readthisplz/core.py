@@ -16,7 +16,7 @@
 """
 import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -981,8 +981,8 @@ def print_elements(outdir, d, limit=12):
     k = collections.Counter(e["kind"] for e in els); u = unread(outdir, d); un = collections.Counter(e["kind"] for e in u)
     print("elements: " + " | ".join(f"{kind}s {k[kind]} (NOT READ {un[kind]})" for kind in ("table", "figure", "equation", "skipped") if k[kind]))
     rows = [e for e in u if e["kind"] != "table" or "skipped" in element_status(outdir, d, e)]     # pending table chunks are just unread chunks
-    for e in rows[:limit]: print(f"  NOT READ {e['id']} {e['label']} p{e['page']}: {element_status(outdir, d, e)}")
-    if len(rows) > limit: print(f"  ... +{len(rows) - limit} more NOT READ (all of them must be named under 'Not read:' in the notes)")
+    for e in rows[:limit]: print(f"  NOT READ {e['id']} {e['label']} p{e['page']}: {element_status(outdir, d, e)[:110]}")
+    if len(rows) > limit: print(f"  ... +{len(rows) - limit} more NOT READ: " + ", ".join(e["label"] for e in rows[limit:])[:400] + ". Name every one under 'Not read:' in the notes.")
     if any(e["kind"] == "equation" for e in els): print("  note: equations lose symbols, signs and fractions in text. Treat equation text as UNVERIFIED until viewed.")
 
 def limits_text(outdir, d) -> str:
@@ -1032,18 +1032,34 @@ def tail_third(t: str) -> str:
     w = norm(t).split(" ")
     return " ".join(w[len(w) * 2 // 3:])
 
-def mark_one(outdir, d, cid, quote, gist, check_order=True, apply=True):
+def squash(s: str) -> str:
+    """Letters and digits only, lower case. PDF text joins or splits hyphenated words ('ecosystem-level' / 'ecosystemlevel'), so compare without them."""
+    return re.sub(r"[^a-z0-9]+", "", norm(s).lower())
+
+def clean_phrase(words: list[str], n: int = 8) -> str:
+    """The first run of n plain-prose words (letters only, no symbols or template junk) in the tail, so a quote is easy to copy and easy to match."""
+    core = lambda x: x.rstrip(".,;:")
+    ok = lambda x: re.fullmatch(r"[A-Za-z][A-Za-z'\u2019-]*[.,;:]?", x) is not None and (len(core(x)) >= 2 or core(x) in ("a", "A", "I"))
+    for i in range(len(words) - n + 1):
+        win = words[i:i + n]
+        if all(ok(x) for x in win) and sum(len(core(x)) >= 3 for x in win) >= n - 3 and any(len(x) > 5 for x in win): return " ".join(win)
+    return ""
+
+def tail_hint(t: str) -> str:
+    w = norm(t).split(" "); k = len(w) * 2 // 3; clean = clean_phrase(w[k:])
+    return f"the last third is words {k + 1}-{len(w)} of {len(w)}; it starts at: \"{' '.join(w[k:k + 8])}\"" + (f". A clean phrase you can quote: \"{clean}\"" if clean and clean != ' '.join(w[k:k + 8]) else "")
+
+def mark_one(outdir, d, cid, quote, gist, apply=True):
     """Return an error string, or None after recording. Caller saves."""
     e = next((c for c in d["chunks"] if c["id"] == cid), None)
     if not e: return f"no chunk {cid}"
     i = d["chunks"].index(e)
-    prev = [c["id"] for c in d["chunks"][:i] if not c["quote"]]
-    if prev and check_order: return f"read in order. Unmarked earlier chunks: {', '.join(prev[:5])}"
     q = norm(quote)
-    if any(c["quote"].lower() == q.lower() for c in d["chunks"] if c is not e): return "this quote is already used for another chunk"
+    if any(squash(c["quote"]) == squash(q) for c in d["chunks"] if c is not e): return "this quote is already used for another chunk"
     if len(q.split()) < MIN_QUOTE_WORDS: return f"quote under {MIN_QUOTE_WORDS} words"
-    if q.lower() not in tail_third(chunk_text(outdir, cid)).lower():       # letter case may differ: the words must match
-        return "quote is not verbatim from the LAST THIRD of the chunk. Read to the end, copy exactly."
+    txt = chunk_text(outdir, cid)
+    if squash(q) not in squash(tail_third(txt)):                           # case, hyphens and spacing may differ: the letters must match
+        return f"quote is not from the LAST THIRD of this chunk ({tail_hint(txt)}). Copy 6+ words from there."
     if len(norm(gist).split()) < 5: return "gist under 5 words"
     if apply: e["quote"], e["gist"] = q, norm(gist)
     return None
@@ -1054,68 +1070,74 @@ def cmd_mark(a):
     save(a.outdir, d); print(f"{a.cid} marked")
 
 def cmd_markbatch(a):
-    """JSON list of {id, quote, gist}. Every entry is checked and EVERY problem is reported at once. The good prefix is saved, in order."""
+    """JSON list of {id, quote, gist}. Every VALID entry is saved. Only the bad ones are listed, each with its reason. Order does not matter:
+    each chunk needs its own quote from its own last third, so no chunk can be skipped."""
     raw = sys.stdin.read() if a.file == "-" else rtext(a.file)
     try: items = json.loads(raw)
     except ValueError as ex: sys.exit(f"REFUSE: bad JSON ({ex})")
-    d = load(a.outdir)
-    problems = [(it.get("id", "?"), mark_one(a.outdir, d, it.get("id", ""), it.get("quote", ""), it.get("gist", ""), check_order=False, apply=False)) for it in items]
-    problems = [(i, e) for i, e in problems if e]
-    ok = []
+    d = load(a.outdir); saved, bad = [], []
     for it in items:
         err = mark_one(a.outdir, d, it.get("id", ""), it.get("quote", ""), it.get("gist", ""))
-        if err: break
-        ok.append(it["id"])
+        (bad.append((it.get("id", "?"), err)) if err else saved.append(it["id"]))
     save(a.outdir, d)
-    if len(ok) < len(items):
-        lines = [f"  {i}: {e}" for i, e in problems] or ["  (the entries are valid but follow an unmarked or refused chunk)"]
-        sys.exit(f"REFUSE: {len(items) - len(ok)} of {len(items)} not saved. Saved: {', '.join(ok) or 'none'}. Problems found in ALL entries:\n" + "\n".join(lines) + "\nFix them and send only the unsaved entries again.")
-    print("marked: " + ", ".join(ok))
+    if bad: sys.exit(f"REFUSE: {len(bad)} of {len(items)} not saved. Saved: {', '.join(saved) or 'none'}.\n" + "\n".join(f"  {i}: {e}" for i, e in bad) + "\nFix only these and send them again.")
+    print("marked: " + ", ".join(saved))
 
 def cmd_next(a):
     d = load(a.outdir); todo = [c for c in d["chunks"] if not c["quote"]][: max(a.n, 1)]
     if not todo: print("ALL CHUNKS MARKED. Run verify."); return
     for e in todo:
-        print(f"--- {e['id']} ({e['words']} words) ---"); print(chunk_text(a.outdir, e["id"])); print(f"--- END {e['id']} ---")
-    print("Now mark each shown chunk (mark, or mark-batch with a JSON list): a verbatim quote from each chunk's LAST THIRD.")
+        t = chunk_text(a.outdir, e["id"]); print(f"--- {e['id']} ({e['words']} words) ---"); print(t); print(f"--- END {e['id']}: quote 6+ words from the last third. {tail_hint(t)} ---")
+    print("Now mark each shown chunk: rtplz mark-batch <hash> - with a JSON list of {id, quote, gist}.")
 
 def cmd_status(a):
     d = load(a.outdir); done = [c for c in d["chunks"] if c["quote"]]
     print(f"coverage {len(done)}/{len(d['chunks'])} chunks, {sum(c['words'] for c in done)}/{d['words']} words")
     missing = [c["id"] for c in d["chunks"] if not c["quote"]]
     if missing: print("missing:", ", ".join(missing))
-    print_elements(a.outdir, d)
-    lt = limits_text(a.outdir, d)
-    if lt and not missing: print(lt)
+    print_elements(a.outdir, d, limit=4)
+    if unread(a.outdir, d): print("full list of what was not read, and what each needs: rtplz limits <hash>")
     return not missing
 
 CITE = re.compile(r'>\s*"([^"]{20,})"\s*\(([ct]\d{3})\)')
 REF = re.compile(r"\(([ct]\d{3})\)")
 
 def cmd_verify(a):
-    ok = cmd_status(a); d = load(a.outdir); ids = {c["id"] for c in d["chunks"]}; bad = []
+    ok = cmd_status(a); d = load(a.outdir); ids = {c["id"] for c in d["chunks"]}; bad = []; warn = []
+    text_ids = [c["id"] for c in d["chunks"] if c["id"].startswith("c")]; texts = {i: chunk_text(a.outdir, i) for i in ids}
+    clean = lambda t: norm(t).replace(",", "")
+    src = clean(" ".join(texts[i] for i in sorted(ids))); cited = set()
     for n in a.notes:
         t = rtext(n)
         for q, cid in CITE.findall(t):
-            if cid not in ids or norm(q).lower() not in norm(chunk_text(a.outdir, cid)).lower(): bad.append(f"{n}: quote not verbatim in {cid}: {q[:50]}")
+            if cid not in ids or squash(q) not in squash(texts.get(cid, "")): bad.append(f"{n}: quote not found in {cid}: {q[:50]}")
         for r in REF.findall(t):
             if r not in ids: bad.append(f"{n}: cites missing chunk {r}")
+        cited |= {r for r in REF.findall(t) + [c for _, c in CITE.findall(t)] if r in ids}
         un = unread(a.outdir, d)
         if un:
-            m = re.search(r"(?is)not read:(.*)", t)
-            sect = m.group(1) if m else ""
+            m = re.search(r"(?is)not read:(.*)", t); sect = m.group(1) if m else ""
             for e in un:
-                if e["label"] not in sect: bad.append(f"{n}: notes must list unread {e['label']} (p{e['page']}) after a line 'Not read:'")
-    src = norm(" ".join(chunk_text(a.outdir, i) for i in sorted(ids))).replace(",", "")
-    for n in a.notes:
-        body = re.split(r"(?i)\bnot read:", rtext(n))[0]                  # the 'Not read:' list is bookkeeping, not a claim about the source
-        body = re.sub(r"\([ct]\d{3}\)|\[\[[^\]]*\]\]|\b[ct]\d{3}\b", " ", body).replace(",", "")
-        for num in sorted(set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?%?(?![\w])", body))):
-            if len(num.rstrip("%").replace(".", "")) >= 2 and num.rstrip("%") not in src and num not in a.allow:
-                bad.append(f"{n}: number {num} is not in the source (derived? pass --allow {num})")
+                if e["label"] not in sect and e["id"] not in sect: bad.append(f"{n}: notes must list unread {e['label']} ({e['id']}, p{e['page']}) after a line 'Not read:'")
+        body_lines = re.split(r"(?i)\bnot read:", t)[0].splitlines()               # the 'Not read:' list is bookkeeping, not a claim
+        for ln_no, ln in enumerate(body_lines, 1):
+            refs = [r for r in REF.findall(ln) + [c for _, c in CITE.findall(ln)] if r in ids]
+            plain = clean(re.sub(r"\([ct]\d{3}\)|\[\[[^\]]*\]\]|\b[ct]\d{3}\b", " ", ln))
+            for num in sorted(set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?%?(?![\w])", plain))):
+                key = num.rstrip("%")
+                if len(key.replace(".", "")) < 2 or num in a.allow or key in a.allow: continue
+                if key not in src: bad.append(f"{n} line {ln_no}: number {num} is not in the source (derived? pass --allow {num}). Line: {ln.strip()[:80]}")
+                elif refs and not any(key in clean(texts[r]) for r in refs):
+                    where = [i for i in sorted(ids) if key in clean(texts[i])][:3]
+                    bad.append(f"{n} line {ln_no}: number {num} is not in the chunk(s) you cited ({', '.join(refs)}). It appears in: {', '.join(where)}. Line: {ln.strip()[:80]}")
+    if a.notes and len(text_ids) >= 6:                                          # long documents: models neglect the middle (arXiv 2410.23609), so check the notes span it
+        thirds = [text_ids[i * len(text_ids) // 3:(i + 1) * len(text_ids) // 3] for i in range(3)]
+        for name, grp in zip(("first", "middle", "last"), thirds):
+            if grp and not (cited & set(grp)): (bad if a.strict else warn).append(f"notes cite nothing from the {name} third of the document ({grp[0]}-{grp[-1]}). Positional-bias risk: add claims from there" + ("" if a.strict else " (use --strict to make this fail)"))
+    for w in warn: print("WARN", w)
     for b in bad: print("FAIL", b)
     if not ok or bad: sys.exit(1)
-    print("VERIFIED: full coverage, every cited quote is verbatim")
+    print("VERIFIED: full coverage, every cited quote is verbatim" + (f", notes cite {len(cited & set(text_ids))} of {len(text_ids)} text chunks" if a.notes else ""))
 
 def keywords(texts: list[str], n=30):
     cnt = collections.Counter()
@@ -1139,6 +1161,28 @@ def cmd_vault(a):
     wtext(v / "Papers" / f"{safe_name(title)}.md", f"---\nsource: {d['source']}\nsha256: {d['sha256']}\nwords: {d['words']}\n---\n# {title}\n\n{limits_text(a.outdir, d)}\n"
         f"Keywords: {' '.join('[['+k+']]' for k in kws)}\n\n{secs}")
     print(f"vault: {len(kws)} keyword notes + 1 paper note in {v}")
+
+HELP = {
+ "formats": """Formats: PDF, web page (URL or .html), DOCX, PPTX, ODT, EPUB, RTF, TXT, MD, CSV/TSV/XLSX (row by row, refused over 20,000 rows),
+code repository (a folder: secrets left out), EML/MBOX, chat export (.json), logs, OpenAPI/SQL/proto/GraphQL (an index first).
+Not read: images, audio, video (give a transcript), archives (unpack first), scans (OCR first).""",
+ "quotes": """A quote proves you saw the END of a chunk. Take 6+ words from the last third. `next` prints where it starts.
+Case, hyphens, spaces and punctuation may differ from the page: PDF text joins and splits words. Do not paraphrase.
+Short last chunks are merged into the one before. A reference list at the end of a chunk is fine to quote from.""",
+ "notes": """Notes: summary, the claims that matter, every number. Cite each claim (c012). Quote as > "text" (c012).
+`verify` checks: every quote exists in its chunk; every number is in the source AND in the chunk you cited; unread items are named after `Not read:`.
+Spread claims over the whole document. Models neglect the middle of long texts: `verify` warns (or fails with --strict) if a third has no citation.
+A number you worked out yourself: --allow N, and write "derived" beside it.""",
+ "limits": """`rtplz limits <hash>` lists every table, figure, equation page, image and skipped file, and what tool each needs.
+Tables are read as extra layout chunks. Figures and equations need page images and a vision model: `extract --visual`, open figures/pNN.png, read the VIEW CODE, then `view`.
+Name everything still NOT READ in your notes. An agent without vision says so.""",
+ "troubleshooting": """REFUSE under N words: scan (needs OCR) or a JavaScript page (save a rendered copy). REFUSE over the word limit: split it, or RR_MAX_WORDS on purpose.
+Two-column PDFs can come out scrambled: try `extract --force --layout`. A quote refused as 'not from the last third': use the hint it prints.
+rtplz not found: `python -m readthisplz doctor`. CACHED: same bytes already read, use recall, or --force to redo."""}
+
+def cmd_help(a):
+    if a.topic in HELP: print(HELP[a.topic]); return
+    print("topics: " + " | ".join(HELP) + "\nExample: rtplz help quotes")
 
 OS_HINTS = {
     "Darwin": "macOS:   brew install poppler",
@@ -1183,8 +1227,9 @@ def cmd_install(a):
     else:
         home = pathlib.Path.home() / ".claude"; sk = home / "skills" / "readthisplz"; cm = home / "commands"
         sk.mkdir(parents=True, exist_ok=True); cm.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(data / "SKILL.md", sk / "SKILL.md"); shutil.copyfile(data / "rtplz.md", cm / "rtplz.md")
-        print(f"installed for Claude Code:\n  {sk / 'SKILL.md'}\n  {cm / 'rtplz.md'}\nStart a new Claude Code session. Then type: /rtplz <file>")
+        shutil.copyfile(data / "SKILL.md", sk / "SKILL.md")
+        for alias in ("rtplz", "plzreadthis"): shutil.copyfile(data / f"{alias}.md", cm / f"{alias}.md")
+        print(f"installed for Claude Code:\n  {sk / 'SKILL.md'}\n  {cm / 'rtplz.md'}\n  {cm / 'plzreadthis.md'}\nStart a new Claude Code session. Then type: /rtplz <file>  (or /plzreadthis <file>, or /readthisplz <file>)")
     print("Any agent with a shell can also use the command directly: rtplz --help")
 
 def main():
@@ -1192,23 +1237,24 @@ def main():
     p.add_argument("--version", action="version", version=f"rtplz {__version__}")
     s = p.add_subparsers(dest="cmd", required=True)
     x = s.add_parser("doctor", help="check Python, poppler and Pillow; print install steps"); x.set_defaults(f=cmd_doctor)
+    x = s.add_parser("help", help="detail on demand: formats, quotes, notes, limits, troubleshooting"); x.add_argument("topic", nargs="?"); x.set_defaults(f=cmd_help)
     x = s.add_parser("install", help="install the skill (default: Claude Code, with the /rtplz command)"); x.add_argument("--agent", choices=["claude", *AGENT_DIRS], default="claude"); x.add_argument("--to", help="only write SKILL.md into <dir>/readthisplz/"); x.set_defaults(f=cmd_install)
     x = s.add_parser("extract"); x.add_argument("file"); x.add_argument("outdir", nargs="?"); x.add_argument("--force", action="store_true"); x.add_argument("--layout", action="store_true", help="whole document in layout mode"); x.add_argument("--tables", choices=["read", "skip"], default="read"); x.add_argument("--visual", action="store_true", help="render figure/equation pages to PNG with a view code"); x.set_defaults(f=cmd_extract)
-    x = s.add_parser("limits"); x.add_argument("outdir"); x.set_defaults(f=cmd_limits)
-    x = s.add_parser("render"); x.add_argument("outdir"); x.set_defaults(f=cmd_render)
-    x = s.add_parser("view"); x.add_argument("outdir"); x.add_argument("eid"); x.add_argument("--code", required=True); x.add_argument("--gist", required=True); x.set_defaults(f=cmd_view)
+    x = s.add_parser("limits"); x.add_argument("outdir", metavar="hash"); x.set_defaults(f=cmd_limits)
+    x = s.add_parser("render"); x.add_argument("outdir", metavar="hash"); x.set_defaults(f=cmd_render)
+    x = s.add_parser("view"); x.add_argument("outdir", metavar="hash"); x.add_argument("eid"); x.add_argument("--code", required=True); x.add_argument("--gist", required=True); x.set_defaults(f=cmd_view)
     x = s.add_parser("check"); x.add_argument("file"); x.set_defaults(f=cmd_check)
     x = s.add_parser("scan"); x.add_argument("folder"); x.add_argument("--max", type=int, default=200); x.set_defaults(f=cmd_scan)
     x = s.add_parser("list"); x.set_defaults(f=cmd_list)
     x = s.add_parser("recall"); x.add_argument("query", nargs="+"); x.add_argument("-n", type=int, default=5); x.set_defaults(f=cmd_recall)
-    x = s.add_parser("mark"); x.add_argument("outdir"); x.add_argument("cid"); x.add_argument("--quote", required=True); x.add_argument("--gist", required=True); x.set_defaults(f=cmd_mark)
-    x = s.add_parser("next"); x.add_argument("outdir"); x.add_argument("-n", type=int, default=1); x.set_defaults(f=cmd_next)
-    x = s.add_parser("mark-batch"); x.add_argument("outdir"); x.add_argument("file", help="JSON file or - for stdin"); x.set_defaults(f=cmd_markbatch)
-    x = s.add_parser("status"); x.add_argument("outdir"); x.set_defaults(f=lambda a: sys.exit(0 if cmd_status(a) else 1))
-    x = s.add_parser("verify"); x.add_argument("outdir"); x.add_argument("notes", nargs="*"); x.add_argument("--allow", action="append", default=[]); x.set_defaults(f=cmd_verify)
-    x = s.add_parser("vault"); x.add_argument("outdir"); x.add_argument("vaultdir"); x.add_argument("--keywords"); x.set_defaults(f=cmd_vault)
+    x = s.add_parser("mark"); x.add_argument("outdir", metavar="hash"); x.add_argument("cid"); x.add_argument("--quote", required=True); x.add_argument("--gist", required=True); x.set_defaults(f=cmd_mark)
+    x = s.add_parser("next"); x.add_argument("outdir", metavar="hash"); x.add_argument("-n", type=int, default=1); x.set_defaults(f=cmd_next)
+    x = s.add_parser("mark-batch"); x.add_argument("outdir", metavar="hash"); x.add_argument("file", help="JSON file or - for stdin"); x.set_defaults(f=cmd_markbatch)
+    x = s.add_parser("status"); x.add_argument("outdir", metavar="hash"); x.set_defaults(f=lambda a: sys.exit(0 if cmd_status(a) else 1))
+    x = s.add_parser("verify"); x.add_argument("outdir", metavar="hash"); x.add_argument("notes", nargs="*"); x.add_argument("--allow", action="append", default=[]); x.add_argument("--strict", action="store_true", help="fail (not warn) when the notes skip a third of the document"); x.set_defaults(f=cmd_verify)
+    x = s.add_parser("vault"); x.add_argument("outdir", metavar="hash"); x.add_argument("vaultdir"); x.add_argument("--keywords"); x.set_defaults(f=cmd_vault)
     a = p.parse_args()
-    if a.cmd not in ("extract", "check", "scan", "list", "recall", "doctor", "install"): a.outdir = resolve(a.outdir)
+    if a.cmd not in ("extract", "check", "scan", "list", "recall", "doctor", "install", "help"): a.outdir = resolve(a.outdir)
     a.f(a)
 
 if __name__ == "__main__": main()

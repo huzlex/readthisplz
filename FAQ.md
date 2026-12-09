@@ -8,6 +8,9 @@ as if it read everything. Nothing checks it. This skill adds a script that refus
 A verbatim quote of 6+ words taken from the last third of the chunk, plus a one-sentence gist. To copy the quote, the agent must have seen the end of the chunk.
 The script refuses a quote that is not in the chunk, is from the first two thirds, or was used for another chunk.
 
+**Why is a quote from the middle of a chunk refused?**
+The quote must come from the last third, so it proves the agent reached the end. `next` and every refusal print the exact words where the last third starts, so nobody has to guess. In two-column PDFs the text can come out interleaved. Try `extract --force --layout` if the last third looks like another section.
+
 **Can the agent cheat?**
 It can copy a tail quote without understanding the chunk. The check proves it saw the text. It does not prove understanding.
 The number check and the citation rule make a careless summary harder, not impossible.
@@ -122,3 +125,18 @@ They get an index on top: the endpoints, tables or definitions found, so the age
 
 **Why are audio and video refused?**
 This tool reads text. It does not transcribe. Give it a transcript, or a text document that holds the link, and it will read that.
+
+**Does the order I mark chunks matter?**
+No. Each chunk needs its own quote from its own last third, so no chunk can be skipped. An earlier version forced order. The test agents found that rule only added friction, so it is gone.
+
+**If one entry in a batch is wrong, is the whole batch lost?**
+No. Every valid entry is saved. Only the bad ones are listed, each with its reason, and you resend just those.
+
+**What does `verify` check about numbers now?**
+A number must be in the source, and if the line cites a chunk, in **that chunk**. A wrong citation is reported with the chunk where the number really is. A number you computed yourself needs `--allow` and the word "derived".
+
+**Why does `verify` warn about the middle of the document?**
+A [2024 study](https://arxiv.org/pdf/2410.23609) reports that models summarise the start and end faithfully and neglect the middle. If your notes cite nothing from a whole third of a long document, `verify` warns. `--strict` makes it fail. This checks that the notes **touch** the middle. It does not prove they understood it.
+
+**What are the three names?**
+`readthisplz`, `rtplz` and `plzreadthis` all run the same program, and `/readthisplz`, `/rtplz`, `/plzreadthis` are the same skill in Claude Code.

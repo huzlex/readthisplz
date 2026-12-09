@@ -2,7 +2,7 @@
 
 A skill that makes an AI agent actually read a whole paper, then keeps what it learned so it never has to read it twice.
 
-Short command: **`/rtplz`**. Full name: `/readthisplz`. Terminal command: `rtplz`.
+Three names for the same thing, use whichever you like: **`/readthisplz`**, **`/rtplz`** (short) and **`/plzreadthis`**. Terminal commands: `rtplz`, `plzreadthis` and `readthisplz`.
 
 ## Download and install
 
@@ -105,9 +105,10 @@ A URL is downloaded once into the cache folder (`_web`). Requests to `arxiv.org`
 1. **Check.** The file is hashed. Already read? You get the saved notes and no re-read.
 2. **Extract.** The text is split into chunks of about 900 words. Warnings appear if the PDF text is damaged.
 2b. **Inventory.** For PDFs it lists every table, figure and equation page. Each table page becomes an extra layout-mode chunk you must read. Figures and equation pages stay NOT READ until viewed.
-3. **Read.** The agent gets one chunk at a time. For each chunk it must submit a verbatim quote of 6+ words
-   from the last third, plus a one-sentence gist. Skipped chunks, invented quotes and reused quotes are refused.
-4. **Notes.** Every claim cites a chunk, like `(c012)`. `verify` fails fake quotes and numbers that are not in the source.
+3. **Read.** The agent gets chunks with `next`, which also prints **where the last third starts**. For each chunk it must submit a quote of 6+ words
+   from the last third, plus a one-sentence gist. Case, hyphens, spaces and punctuation may differ from the page (PDF extraction changes them), but the letters must match.
+   Invented quotes, quotes from the head of a chunk and reused quotes are refused, with the reason and the hint. Order does not matter: each chunk needs its own tail quote, so none can be skipped.
+4. **Notes.** Every claim cites a chunk, like `(c012)`. `verify` fails fake quotes, and numbers that are not in the **chunk you cited** (it tells you where the number really is). It warns when the notes skip a whole third of a long document, because models tend to neglect the middle.
 5. **Vault.** An Obsidian vault is written: one note per paper, one note per keyword, linked to the chunks.
 6. **Cache.** Everything is saved by file hash. Ask about the paper later with `recall`.
 
@@ -126,8 +127,9 @@ A URL is downloaded once into the cache folder (`_web`). Requests to `arxiv.org`
 | `rtplz render <hash>` | Renders figure and equation pages to PNG, with a random VIEW CODE stamped on each. |
 | `rtplz view <hash> <id> --code C --gist G` | Records that a figure or equation page was viewed. The code proves the image was opened. |
 | `rtplz limits <hash>` | Lists everything that needs an extra tool (image viewer, math OCR) and the known limits of this read. |
-| `rtplz status <hash>` | Coverage: chunks and words read. |
-| `rtplz verify <hash> notes.md` | Fails on a gap, a fake quote, or a number not in the source. |
+| `rtplz status <hash>` | Coverage: chunks and words read, a short NOT READ summary. The full list is in `limits`. |
+| `rtplz help <topic>` | Detail on demand: `formats`, `quotes`, `notes`, `limits`, `troubleshooting`. The skill file stays short and points here. |
+| `rtplz verify <hash> notes.md [--strict]` | Fails on a gap, a fake quote, a number not in the cited chunk, or an unnamed unread item. Warns on a skipped third. |
 | `rtplz vault <hash> <dir> --keywords a,b,c` | Builds the Obsidian vault. Only after 100% coverage. |
 | `rtplz recall <words...>` | Searches every chunk already read, across all papers. |
 | `rtplz list` | Shows what is cached. |
@@ -156,8 +158,9 @@ For saved web pages (`.html`), scripts, menus and tags are stripped before readi
 ## What you are getting
 
 **Checked by the script (the agent cannot fake these)**
-- Every text chunk was seen to its end: a quote from the last third that matches the source word for word (letter case may differ), in order, never reused. A tiny last chunk is merged into the one before it.
-- Every quote and number in the notes exists in the source.
+- Every text chunk was seen to its end: a quote from its last third, matching the source letter for letter (case, hyphens and spacing aside), never reused. A tiny last chunk is merged into the one before it.
+- Every quote in the notes exists in the chunk it cites. Every number is in the source **and in the chunk cited on the same line**.
+- The notes cover the whole document: `verify` warns (`--strict` fails) if a third of it has no citation.
 - Every table, figure and equation page found is accounted for: read, viewed, or named under `Not read:`.
 - A figure counts as viewed only with the VIEW CODE printed on its page image. Where the figure has printed labels, the gist must also quote at least 2 of them.
 

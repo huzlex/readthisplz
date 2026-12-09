@@ -14,6 +14,7 @@ class P(unittest.TestCase):
         home = self.d / "home" / ".claude"
         self.assertTrue((home / "skills" / "readthisplz" / "SKILL.md").read_text(encoding="utf-8").startswith("---\nname: readthisplz"))
         self.assertIn("readthisplz", (home / "commands" / "rtplz.md").read_text(encoding="utf-8"))
+        self.assertIn("readthisplz", (home / "commands" / "plzreadthis.md").read_text(encoding="utf-8")); self.assertIn("plzreadthis", (home / "commands" / "plzreadthis.md").read_text(encoding="utf-8"))
         self.assertEqual(sorted(p.name for p in (self.d / "home").iterdir()), [".claude"])
 
     def test_install_to_other_agent_dir_writes_only_the_skill_file(self):

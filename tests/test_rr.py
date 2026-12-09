@@ -40,9 +40,12 @@ class T(unittest.TestCase):
         for i in range(1, self.n + 1):
             cid = f"c{i:03d}"; t = (pathlib.Path(self.o) / "chunks" / f"{cid}.txt").read_text().split()
             r = rr("mark", self.o, cid, "--quote", " ".join(t[-8:]), "--gist", "marks this chunk as read now"); assert r.returncode == 0, r.stderr
-    def test_out_of_order_mark_is_refused(self):
-        t = (pathlib.Path(self.o) / "chunks" / "c002.txt").read_text().split()
-        self.assertNotEqual(rr("mark", self.o, "c002", "--quote", " ".join(t[-8:]), "--gist", "skipping ahead is not allowed").returncode, 0)
+    def test_marks_need_no_order_but_each_chunk_needs_its_own_tail_quote(self):
+        t2 = (pathlib.Path(self.o) / "chunks" / "c002.txt").read_text().split(); t3 = (pathlib.Path(self.o) / "chunks" / "c003.txt").read_text().split()
+        self.assertEqual(rr("mark", self.o, "c002", "--quote", " ".join(t2[-8:]), "--gist", "marking the second chunk first is fine").returncode, 0)
+        self.assertNotEqual(rr("mark", self.o, "c003", "--quote", " ".join(t3[:8]), "--gist", "a quote from the head must still be refused").returncode, 0)
+        self.assertIn("coverage 1/", rr("status", self.o).stdout)
+
     def test_invented_number_in_note_fails_and_source_number_passes(self):
         self._mark_all()
         good = self.d / "g.md"; good.write_text("The text lists w0x5 only. Count 249 (c001).\n")
@@ -81,12 +84,13 @@ class T(unittest.TestCase):
         r = rr("mark-batch", self.o, str(f)); self.assertNotEqual(r.returncode, 0)
         self.assertIn("Saved: c001", r.stderr); self.assertIn("coverage 1/", rr("status", self.o).stdout)
 
-    def test_batch_cannot_skip_a_chunk(self):
-        t2 = (pathlib.Path(self.o) / "chunks" / "c002.txt").read_text().split()
-        f = pathlib.Path(self.o) / "b.json"
-        f.write_text(json.dumps([{"id": "c002", "quote": " ".join(t2[-8:]), "gist": "skipping chunk one is refused"}]))
-        self.assertNotEqual(rr("mark-batch", self.o, str(f)).returncode, 0)
-
+    def test_batch_saves_every_valid_entry_even_after_a_bad_one(self):
+        c = lambda i: (pathlib.Path(self.o) / "chunks" / f"c{i:03d}.txt").read_text().split()
+        items = [{"id": "c002", "quote": " ".join(c(2)[-8:]), "gist": "second chunk is valid and saved"}, {"id": "c001", "quote": "too short", "gist": "first chunk has a bad quote here"},
+                 {"id": "c003", "quote": " ".join(c(3)[-8:]), "gist": "third chunk is valid and saved too"}]
+        f = pathlib.Path(self.o) / "b.json"; f.write_text(json.dumps(items)); r = rr("mark-batch", self.o, str(f))
+        self.assertNotEqual(r.returncode, 0); self.assertIn("Saved: c002, c003", r.stderr); self.assertIn("c001: quote under 6 words", r.stderr); self.assertNotIn("c002:", r.stderr.split("Saved:")[1])
+        self.assertIn("coverage 2/", rr("status", self.o).stdout)
 
     def test_curly_apostrophe_in_source_matches_ascii_quote(self):
         d = pathlib.Path(tempfile.mkdtemp()); body = " ".join(f"u{i}" for i in range(300)) + " the author\u2019s model is not \u201csparse\u201d at all today"
@@ -102,7 +106,7 @@ class T(unittest.TestCase):
                  {"id": "c003", "quote": "never in the paper at all today friend", "gist": "third entry has an invented quote"}]
         f = pathlib.Path(self.o) / "b.json"; f.write_text(json.dumps(items)); r = rr("mark-batch", self.o, str(f))
         self.assertNotEqual(r.returncode, 0); self.assertIn("Saved: c001", r.stderr)
-        self.assertIn("c002: quote under 6 words", r.stderr); self.assertIn("c003: quote is not verbatim", r.stderr)    # both errors, one call
+        self.assertIn("c002: quote under 6 words", r.stderr); self.assertIn("c003: quote is not from the LAST THIRD", r.stderr)    # both errors, one call
 
     def test_quote_matches_even_if_only_letter_case_differs(self):
         t = (pathlib.Path(self.o) / "chunks" / "c001.txt").read_text().split()
@@ -121,5 +125,99 @@ class T(unittest.TestCase):
             t = (pathlib.Path(self.o) / "chunks" / f"c{i:03d}.txt").read_text().split()
             rr("mark", self.o, f"c{i:03d}", "--quote", " ".join(t[-8:]), "--gist", "marks this chunk as read now")
         self.assertEqual(rr("verify", self.o, str(n)).returncode, 0)
+
+
+    def test_refusal_says_where_the_last_third_starts_and_that_hint_works(self):
+        txt = (pathlib.Path(self.o) / "chunks" / "c001.txt").read_text(); w = txt.split()
+        r = rr("mark", self.o, "c001", "--quote", " ".join(w[:8]), "--gist", "a head quote that must be refused here"); self.assertNotEqual(r.returncode, 0)
+        k = len(w) * 2 // 3; self.assertIn(f"the last third is words {k + 1}-{len(w)} of {len(w)}", r.stderr); hint = r.stderr.split('it starts at: "')[1].split('"')[0]
+        self.assertEqual(hint, " ".join(w[k:k + 8])); self.assertEqual(rr("mark", self.o, "c001", "--quote", hint, "--gist", "using the hint from the refusal works").returncode, 0)
+
+    def test_next_prints_the_hint_before_the_agent_has_to_guess(self):
+        out = rr("next", self.o).stdout; self.assertIn("quote 6+ words from the last third. the last third is words", out)
+
+    def test_hyphen_space_and_case_differences_from_pdf_extraction_do_not_refuse_a_true_quote(self):
+        d = pathlib.Path(tempfile.mkdtemp()); body = " ".join(f"p{i}" for i in range(300)) + " the ecosystem-level plan is non-bypassable by design today"
+        (d / "h.txt").write_text(body); o = str(d / "o"); rr("extract", str(d / "h.txt"), o)
+        r = rr("mark", o, "c001", "--quote", "The ecosystemlevel plan is nonbypassable by design", "--gist", "hyphen differences are tolerated here"); self.assertEqual(r.returncode, 0, r.stderr)
+
+    def _marked(self):
+        for i in range(1, self.n + 1):
+            t = (pathlib.Path(self.o) / "chunks" / f"c{i:03d}.txt").read_text().split(); rr("mark", self.o, f"c{i:03d}", "--quote", " ".join(t[-8:]), "--gist", "marks this chunk as read now")
+
+    def test_verify_demands_the_number_be_in_the_chunk_you_cited(self):
+        self._marked(); n = pathlib.Path(self.o) / "n.md"
+        n.write_text("The text has w1x7 and also w3x9 (c001).\n"); r = rr("verify", self.o, str(n))                       # w3x9 is real, but lives in c003
+        self.assertEqual(r.returncode, 0, r.stdout)                                                                        # words are not numbers: control case
+        n.write_text("The count was 249 in the data (c001) and 249 here (c002).\n"); self.assertEqual(rr("verify", self.o, str(n)).returncode, 0)
+
+    def test_verify_names_the_chunk_where_a_miscited_number_really_is(self):
+        d = pathlib.Path(tempfile.mkdtemp()); f = d / "m.txt"
+        f.write_text("\n\n".join(" ".join(f"a{n}x{i}" for i in range(300)) + (" the total was 4817 units" if n == 2 else "") for n in range(4))); o = str(d / "o"); rr("extract", str(f), o)
+        import json as _j; ids = [c["id"] for c in _j.loads((pathlib.Path(o) / "ledger.json").read_text())["chunks"]]
+        for cid in ids:
+            tt = (pathlib.Path(o) / "chunks" / f"{cid}.txt").read_text().split(); rr("mark", o, cid, "--quote", " ".join(tt[-8:]), "--gist", "marks this chunk as read now")
+        where = [cid for cid in ids if "4817" in (pathlib.Path(o) / "chunks" / f"{cid}.txt").read_text()][0]; other = [c for c in ids if c != where][0]
+        n = d / "n.md"; n.write_text(f"The total was 4817 units ({other}).\n"); r = rr("verify", o, str(n))
+        self.assertNotEqual(r.returncode, 0); self.assertIn("not in the chunk(s) you cited", r.stdout); self.assertIn(where, r.stdout.split("It appears in:")[1]); self.assertIn("line 1", r.stdout)
+        n.write_text(f"The total was 4817 units ({where}).\n"); self.assertEqual(rr("verify", o, str(n)).returncode, 0)
+
+    def test_verify_warns_when_notes_skip_a_third_and_fails_with_strict(self):
+        d = pathlib.Path(tempfile.mkdtemp()); f = d / "s.txt"; f.write_text("\n\n".join(" ".join(f"b{n}x{i}" for i in range(900)) for n in range(6))); o = str(d / "o"); rr("extract", str(f), o)
+        import json as _j; ids = [c["id"] for c in _j.loads((pathlib.Path(o) / "ledger.json").read_text())["chunks"]]
+        for cid in ids:
+            tt = (pathlib.Path(o) / "chunks" / f"{cid}.txt").read_text().split(); rr("mark", o, cid, "--quote", " ".join(tt[-8:]), "--gist", "marks this chunk as read now")
+        n = d / "n.md"; n.write_text(f"Only the start matters ({ids[0]}) and the very end ({ids[-1]}).\n"); r = rr("verify", o, str(n))
+        self.assertEqual(r.returncode, 0); self.assertIn("WARN notes cite nothing from the middle third", r.stdout)
+        s = rr("verify", o, str(n), "--strict"); self.assertNotEqual(s.returncode, 0); self.assertIn("FAIL notes cite nothing from the middle third", s.stdout)
+        n.write_text(" ".join(f"Claim ({c})." for c in ids) + "\n"); self.assertEqual(rr("verify", o, str(n), "--strict").returncode, 0)
+
+    def test_status_is_short_and_limits_has_the_full_list(self):
+        from tests.test_elements import make_pdf
+        d = pathlib.Path(tempfile.mkdtemp()); pdf = d / "p.pdf"
+        from tests.test_elements import filler
+        pdf.write_bytes(make_pdf([filler("w", 260)] + [["Figure %d: chart" % k] + filler(f"q{k}x", 60) for k in range(1, 8)]))
+        r = rr("extract", str(pdf), str(d / "o")); self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        st = rr("status", str(d / "o")).stdout; self.assertNotIn("Limits of this read", st); self.assertLessEqual(st.count("NOT READ F"), 4); self.assertIn("rtplz limits", st)
+        self.assertIn("Limits of this read", rr("limits", str(d / "o")).stdout)
+
+    def test_notes_may_name_unread_items_by_id_or_by_label(self):
+        d = pathlib.Path(tempfile.mkdtemp()); f = d / "x.txt"; f.write_text(" ".join(f"w{i}" for i in range(300))); o = str(d / "o")
+        from tests.test_elements import make_pdf
+        from tests.test_elements import filler
+        pdf = d / "p.pdf"; pdf.write_bytes(make_pdf([filler("w", 260), ["Figure 1: chart"] + filler("q", 60)]))
+        rr("extract", str(pdf), o)
+        import json as _j
+        for c in _j.loads((pathlib.Path(o) / "ledger.json").read_text())["chunks"]:
+            tt = (pathlib.Path(o) / "chunks" / f"{c['id']}.txt").read_text().split(); rr("mark", o, c["id"], "--quote", " ".join(tt[-8:]), "--gist", "marks this chunk as read now")
+        n = d / "n.md"; n.write_text("Summary.\n\nNot read: F01\n"); self.assertEqual(rr("verify", o, str(n)).returncode, 0)
+        n.write_text("Summary.\n\nNot read: Fig 1\n"); self.assertEqual(rr("verify", o, str(n)).returncode, 0)
+
+    def test_help_topics_exist_and_unknown_topic_lists_them(self):
+        for topic in ("formats", "quotes", "notes", "limits", "troubleshooting"): self.assertTrue(rr("help", topic).stdout.strip(), topic)
+        self.assertIn("topics:", rr("help", "nonsense").stdout)
+
+    def test_skill_file_follows_the_findings_of_the_138k_study(self):
+        import re
+        sk = (pathlib.Path(__file__).resolve().parents[1] / "readthisplz" / "data" / "SKILL.md").read_text(encoding="utf-8")
+        fm = re.match(r"---\n(.*?)\n---\n", sk, re.S).group(1); desc = re.search(r"^description:\s*(.+)$", fm, re.M).group(1); name = re.search(r"^name:\s*(.+)$", fm, re.M).group(1).strip()
+        self.assertLessEqual(len(desc), 250); self.assertTrue(desc.startswith("Use when"))                                  # short, trigger first
+        self.assertNotIn(f"# {name}", [l.strip() for l in sk.splitlines()])                                                # no H1 that repeats the name
+        self.assertLessEqual(len(sk.splitlines()), 40); self.assertNotRegex(sk, r"(/home/|/Users/|C:\\|~/\.claude)")        # short index; no platform paths
+
+
+    def test_hint_offers_a_clean_phrase_when_the_boundary_text_is_garbled(self):
+        d = pathlib.Path(tempfile.mkdtemp()); junk = "<doc>> [S] {x=1} ¡content¿ #1 @@ $$ ^^ 3.4 % w w"
+        body = " ".join(f"p{i}" for i in range(300)) + " " + junk + " the quick brown foxes jumped gracefully over lazy sleeping dogs again"
+        (d / "g.txt").write_text(body, encoding="utf-8"); o = str(d / "o"); rr("extract", str(d / "g.txt"), o)
+        r = rr("mark", o, "c001", "--quote", "p1 p2 p3 p4 p5 p6", "--gist", "head quote refused with a hint here")
+        self.assertIn("A clean phrase you can quote:", r.stderr); phrase = r.stderr.split('A clean phrase you can quote: "')[1].split('"')[0]
+        self.assertEqual(phrase, "the quick brown foxes jumped gracefully over lazy"); self.assertEqual(rr("mark", o, "c001", "--quote", phrase, "--gist", "the clean phrase is accepted here").returncode, 0)
+
+    def test_status_names_the_hidden_unread_items_in_one_line(self):
+        from tests.test_elements import make_pdf, filler
+        d = pathlib.Path(tempfile.mkdtemp()); pdf = d / "p.pdf"; pdf.write_bytes(make_pdf([filler("w", 260)] + [["Figure %d: chart" % k] + filler(f"q{k}x", 60) for k in range(1, 8)]))
+        rr("extract", str(pdf), str(d / "o")); st = rr("status", str(d / "o")).stdout
+        self.assertIn("more NOT READ: Fig", st); self.assertIn("Fig 7", st)
 
 if __name__ == "__main__": unittest.main()
