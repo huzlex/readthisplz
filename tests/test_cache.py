@@ -100,4 +100,22 @@ class C(unittest.TestCase):
         out = self.rr("check", str(self.d / "p.html")).stdout
         self.assertIn("Aug 1, 2025 (published)", out); self.assertNotIn("Jun 17, 2024", out)
 
+
+    def test_web_page_junk_is_dropped_and_structure_is_kept(self):
+        body = " ".join(f"real{i}" for i in range(260))
+        html = ("<html><head><title>A Page About Things</title></head><body><a href='#m'>Skip to main content</a><header><nav>Home Products Pricing</nav></header>"
+                f"<main><article><h1>A Page About Things</h1><p>Published Aug 1, 2025</p><p>{body}</p><button>Copy</button>"
+                "<table><tr><th>Name</th><th>Score</th></tr><tr><td>Alpha</td><td>1.5</td></tr></table>"
+                "<pre>def f():\n    return 1</pre><img src='x.png' alt='A bar chart of scores' width='800'><img src='i.png' width='16'>"
+                "<div><h2>Related articles</h2><p>Older post Jan 9, 2024</p><p>Another one May 14, 2023</p></div>"
+                "</article></main><footer>Terms Privacy</footer></body></html>")
+        (self.d / "w.html").write_text(html, encoding="utf-8")
+        r = self.rr("extract", str(self.d / "w.html")); self.assertEqual(r.returncode, 0, r.stderr)
+        h = pathlib.Path(self.env["RR_CACHE"]) / [l for l in r.stdout.splitlines() if l.startswith("work dir:")][0].split("work dir:")[1].strip().replace(chr(92), "/").split("/")[-1]
+        t = (h / "chunks" / "c001.txt").read_text(encoding="utf-8")
+        for junk in ("Skip to main content", "Home Products", "Copy", "Terms Privacy", "Older post", "Jan 9, 2024", "Related articles"): self.assertNotIn(junk, t, junk)
+        self.assertIn("real5", t); self.assertIn("[TABLE]\nName | Score\nAlpha | 1.5\n[/TABLE]", t); self.assertIn("def f():\n    return 1", t)
+        self.assertIn("[IMAGE: A bar chart of scores]", t); self.assertEqual(t.count("[IMAGE"), 1)          # the 16 px icon is not counted
+        self.assertIn("Images x1", r.stdout); self.assertIn("NOT READ", r.stdout)
+
 if __name__ == "__main__": unittest.main()

@@ -94,4 +94,32 @@ class T(unittest.TestCase):
         r = rr("mark", o, "c001", "--quote", "the author's model is not \"sparse\" at all today", "--gist", "typography folding works in the check")
         self.assertEqual(r.returncode, 0, r.stderr)
 
+
+    def test_batch_reports_every_problem_at_once(self):
+        t = lambda i: (pathlib.Path(self.o) / "chunks" / f"c{i:03d}.txt").read_text().split()
+        items = [{"id": "c001", "quote": " ".join(t(1)[-8:]), "gist": "the first entry here is valid"},
+                 {"id": "c002", "quote": "short quote", "gist": "second entry has a quote that is too short"},
+                 {"id": "c003", "quote": "never in the paper at all today friend", "gist": "third entry has an invented quote"}]
+        f = pathlib.Path(self.o) / "b.json"; f.write_text(json.dumps(items)); r = rr("mark-batch", self.o, str(f))
+        self.assertNotEqual(r.returncode, 0); self.assertIn("Saved: c001", r.stderr)
+        self.assertIn("c002: quote under 6 words", r.stderr); self.assertIn("c003: quote is not verbatim", r.stderr)    # both errors, one call
+
+    def test_quote_matches_even_if_only_letter_case_differs(self):
+        t = (pathlib.Path(self.o) / "chunks" / "c001.txt").read_text().split()
+        r = rr("mark", self.o, "c001", "--quote", " ".join(t[-8:]).upper(), "--gist", "an upper case quote still matches here"); self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_tiny_last_chunk_is_merged_into_the_one_before(self):
+        d = pathlib.Path(tempfile.mkdtemp()); f = d / "t.txt"
+        f.write_text("\n\n".join(" ".join(f"a{n}x{i}" for i in range(300)) for n in range(3)) + "\n\nacknowledgments are short here")
+        r = rr("extract", str(f), str(d / "o")); self.assertEqual(r.returncode, 0, r.stderr)
+        chunks = json.loads((d / "o" / "ledger.json").read_text())["chunks"]
+        self.assertTrue(all(c["words"] >= 150 for c in chunks)); self.assertIn("acknowledgments", (d / "o" / "chunks" / f"{chunks[-1]['id']}.txt").read_text())
+
+    def test_numbers_inside_the_not_read_section_are_not_checked_against_the_source(self):
+        n = pathlib.Path(self.o) / "n.md"; n.write_text("Summary only.\n\nNot read: nothing, 9999 words covered\n")
+        for i in range(1, self.n + 1):
+            t = (pathlib.Path(self.o) / "chunks" / f"c{i:03d}.txt").read_text().split()
+            rr("mark", self.o, f"c{i:03d}", "--quote", " ".join(t[-8:]), "--gist", "marks this chunk as read now")
+        self.assertEqual(rr("verify", self.o, str(n)).returncode, 0)
+
 if __name__ == "__main__": unittest.main()

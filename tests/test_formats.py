@@ -132,4 +132,17 @@ class F(unittest.TestCase):
         try: r = self.rr("extract", s.url("/app")); self.assertNotEqual(r.returncode, 0); self.assertIn("JavaScript", r.stderr)
         finally: s.stop()
 
+
+    def test_arxiv_requests_are_spaced_15_seconds_apart_across_runs(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("m", ROOT / "readthisplz" / "core.py"); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+        clock = [1000.0]; slept = []
+        now = lambda: clock[0]; sleep = lambda s: (slept.append(s), clock.__setitem__(0, clock[0] + s))
+        st = self.d / "state"
+        self.assertEqual(m.polite_wait("arxiv.org", st, now, sleep), 0.0)                 # first request: no wait
+        clock[0] += 4; self.assertAlmostEqual(m.polite_wait("export.arxiv.org", st, now, sleep), 11.0)   # 4 s later: wait the other 11 s (subdomain too)
+        clock[0] += 20; self.assertEqual(m.polite_wait("arxiv.org", st, now, sleep), 0.0)  # 20 s later: no wait
+        self.assertEqual(m.polite_wait("example.com", st, now, sleep), 0.0)               # other hosts are not delayed
+        self.assertEqual(slept, [11.0])
+
 if __name__ == "__main__": unittest.main()

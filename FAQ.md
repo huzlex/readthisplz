@@ -93,6 +93,9 @@ Yes. `rtplz extract https://...` downloads the page into the cache and reads it.
 **Which documents does it read?**
 PDF, DOCX, PPTX, ODT, EPUB, RTF, HTML, TXT and MD. It uses only the Python standard library for the Office formats. Old `.doc`, `.ppt` and `.xls` files are not supported. Save them in the newer format first.
 
+**What happens to the junk on a web page (menus, "related articles", buttons)?**
+It is dropped. The reader keeps the page's `<article>` or `<main>` and removes navigation, headers, footers, forms, buttons and any block under a "Related articles" style heading. It also ignores the dates inside those blocks. Image alt text is kept as `[IMAGE: ...]`. This is a heuristic. A page with unusual markup can still leak some junk or lose a real section, so skim the first chunk.
+
 **What happens to images in a Word or PowerPoint file?**
 They are counted and listed as "Images xN" under NOT READ. The notes must name them. This tool cannot show you those images. Open the file to look at them.
 

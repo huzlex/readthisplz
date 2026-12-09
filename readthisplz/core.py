@@ -16,7 +16,7 @@
 """
 import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -53,15 +53,97 @@ def norm(s):
 
 LAYOUT = False        # set by extract --layout. Default is reading order: two-column PDFs stay contiguous.
 
-def html_to_text(raw: str) -> tuple[str, str]:
-    """(title, readable text). Web pages are markup: scripts, styles and tags must not count as the paper."""
+from html.parser import HTMLParser
+
+_SKIP_TAGS = {"script", "style", "noscript", "svg", "head", "nav", "header", "footer", "aside", "form", "button", "template", "select", "iframe", "canvas"}
+_VOID = {"br", "img", "hr", "input", "meta", "link", "source", "area", "base", "col", "embed", "param", "track", "wbr"}
+_BLOCK = {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "article", "blockquote", "figcaption", "ul", "ol", "dl", "dt", "dd", "main", "figure", "details", "summary"}
+_REL_HEAD = re.compile(r"(?i)^(related (articles?|content|posts?|reading|stories|resources)|keep reading|read next|more from .{0,40}|you (might|may) also like|further reading|latest (news|posts))$")
+_JUNK_ATTR = re.compile(r"(?i)(^|[\s_-])(cookie|newsletter|breadcrumb|sidebar|social|promo|banner|menu|skip-link)($|[\s_-])")
+_BOILER = {"skip to main content", "copy", "share", "see more...", "view more", "read more", "subscribe", "back to top", "copy link", "copied"}
+
+class _HTMLText(HTMLParser):
+    """Readable text from a web page: no scripts, menus, footers, related-article blocks. Tables and images are kept as markers."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack, self.paras, self.art, self.cur = [], [], [], []
+        self.in_pre = False; self.pre = []; self.head = None; self.images = 0
+        self.table = None; self.row = None; self.cell = None
+
+    def _skipping(self): return any(e["skip"] for e in self.stack)
+    def _in_content(self): return any(e["tag"] in ("article", "main") for e in self.stack)
+    def _emit(self, text):
+        t = text.strip()
+        if not t or t.lower() in _BOILER: return
+        self.paras.append(t)
+        if self._in_content(): self.art.append(t)
+    def _flush(self):
+        if self.cur: self._emit(re.sub(r"[ \t\r\f\v\n]+", " ", "".join(self.cur))); self.cur = []
+
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        parent_killed = any(e.get("kill") for e in self.stack)
+        label = " ".join(a.get(k, "") for k in ("class", "id", "aria-label"))
+        skip = (tag in _SKIP_TAGS or parent_killed or a.get("role", "") in ("navigation", "banner", "contentinfo", "complementary")
+                or a.get("aria-hidden") == "true" or "hidden" in a or bool(_JUNK_ATTR.search(label)))
+        if tag == "img" and not skip and not self._skipping():
+            w = a.get("width", ""); 
+            if not (w.isdigit() and int(w) < 64):
+                self.images += 1; self._flush(); alt = norm(a.get("alt", "")); self._emit(f"[IMAGE: {alt}]" if alt else "[IMAGE]")
+        if tag == "br" and not self._skipping(): self.cur.append("\n")
+        if tag in _VOID: return
+        if tag in _BLOCK and not self._skipping(): self._flush()
+        if tag == "table" and not self._skipping(): self._flush(); self.table = []
+        elif tag == "tr" and self.table is not None: self.row = []; self.table.append(self.row)
+        elif tag in ("td", "th") and self.row is not None: self.cell = []; self.row.append(self.cell)
+        if tag == "pre" and not self._skipping(): self._flush(); self.in_pre = True; self.pre = []
+        if re.fullmatch(r"h[1-6]", tag) and not self._skipping(): self.head = []
+        self.stack.append({"tag": tag, "skip": skip, "kill": False})
+
+    def handle_endtag(self, tag):
+        if tag in _VOID: return
+        idx = next((i for i in range(len(self.stack) - 1, -1, -1) if self.stack[i]["tag"] == tag), None)
+        if idx is None: return
+        skipping = any(e["skip"] for e in self.stack[:idx + 1])
+        del self.stack[idx:]
+        if skipping: return
+        if tag in ("td", "th"): self.cell = None
+        elif tag == "tr": self.row = None
+        elif tag == "table" and self.table is not None:
+            rows = [" | ".join(norm(" ".join(c)) for c in r) for r in self.table if r]
+            if rows: self._emit("[TABLE]\n" + "\n".join(rows) + "\n[/TABLE]")
+            self.table = None
+        elif tag == "pre" and self.in_pre:
+            self.in_pre = False; code = "".join(self.pre).strip("\n")
+            if code.strip(): self._emit(code)
+        elif re.fullmatch(r"h[1-6]", tag) and self.head is not None:
+            ht = norm("".join(self.head)); self.head = None
+            if _REL_HEAD.match(ht) and self.stack: self.stack[-1]["kill"] = True; self.cur = []; return   # drop this heading and the rest of its block
+        if tag in _BLOCK: self._flush()
+
+    def handle_data(self, data):
+        if self._skipping(): return
+        if self.head is not None: self.head.append(data)
+        if self.in_pre: self.pre.append(data)
+        elif self.cell is not None: self.cell.append(data)
+        else: self.cur.append(data)
+
+def html_extract(raw: str) -> dict:
+    """{'title', 'text', 'images'} for a web page. Uses the page's <article>/<main> when it holds real content."""
     import html as _h
-    title = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
-    t = re.sub(r"(?is)<(script|style|noscript|svg|head|nav|footer|form)\b.*?</\1>", " ", raw)
-    t = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|section|article|blockquote|pre)>", "\n\n", t)
-    t = _h.unescape(re.sub(r"<[^>]+>", " ", t))
-    t = "\n\n".join(re.sub(r"[ \t\r\f\v]+", " ", x).strip() for x in re.split(r"\n\s*\n", t) if x.strip())
-    return (norm(_h.unescape(re.sub(r"<[^>]+>", "", title.group(1)))) if title else ""), t
+    m = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
+    title = norm(_h.unescape(re.sub(r"<[^>]+>", "", m.group(1)))) if m else ""
+    ps = _HTMLText(); ps.feed(raw); ps.close(); ps._flush()
+    full, art = "\n\n".join(ps.paras), "\n\n".join(ps.art)
+    use = art if len(art.split()) >= 200 else full
+    return {"title": title, "text": use, "images": ps.images if use is full else sum(1 for x in ps.art if x.startswith("[IMAGE"))}
+
+def html_to_text(raw: str) -> tuple[str, str]:
+    d = html_extract(raw); return d["title"], d["text"]
+
+def html_elements(p: pathlib.Path) -> list[dict]:
+    n = html_extract(rtext(p))["images"]
+    return [{"id": "F01", "kind": "figure", "label": f"Images x{n}", "page": 0, "no_render": True}] if n else []
 
 def load_text(p: pathlib.Path) -> str:
     if p.suffix.lower() in (".html", ".htm"): return html_to_text(rtext(p))[1]
@@ -97,6 +179,8 @@ def chunk(text: str) -> list[str]:
             out.append("\n\n".join(cur)); cur, n = [], 0
         cur.append(para); n += w
     if cur: out.append("\n\n".join(cur))
+    while len(out) > 1 and len(out[-1].split()) < 150:       # a tiny last chunk makes the 'last third' quote check meaningless
+        last = out.pop(); out[-1] = out[-1] + "\n\n" + last
     return out
 
 def ledger_path(o): return pathlib.Path(o) / "ledger.json"
@@ -126,6 +210,7 @@ def cmd_extract(a):
     for w in warn: print("WARN", w)
     chunks = chunk(text); prose = len(chunks); els = []; tchunks = []
     if src.suffix.lower() in OFFICE: els = doc_elements(src)
+    if src.suffix.lower() in (".html", ".htm"): els = html_elements(src)
     if src.suffix.lower() == ".pdf":
         els = inventory(src)
         for w in sorted(INV_WARN): print("WARN", w)
@@ -299,10 +384,26 @@ URL_MAX = 60 * 1024 * 1024
 
 def is_url(s: str) -> bool: return bool(re.match(r"(?i)^[a-z][a-z0-9+.-]*://", s))
 
+HOST_DELAY = {"arxiv.org": 15.0}          # seconds between requests. arXiv's robots.txt asks for a 15 s crawl delay.
+
+def polite_wait(host: str, state_dir: pathlib.Path, now=None, sleep=None) -> float:
+    """Wait so that requests to the same host stay apart, across separate rtplz runs. Returns seconds slept."""
+    import time
+    now = now or time.time; sleep = sleep or time.sleep
+    key, gap = next(((k, v) for k, v in HOST_DELAY.items() if host == k or host.endswith("." + k)), (None, 0.0))
+    if not gap: return 0.0
+    state_dir.mkdir(parents=True, exist_ok=True); f = state_dir / f".last-{safe_name(key)}"      # one timer per DOMAIN, not per subdomain
+    try: last = float(f.read_text())
+    except (OSError, ValueError): last = 0.0
+    wait = max(0.0, last + gap - now())
+    if wait: sleep(wait)
+    f.write_text(str(now())); return wait
+
 def fetch_url(url: str) -> pathlib.Path:
     """Download a web page or document into the cache and return the local file. http and https only."""
     u = urllib.parse.urlparse(url)
     if u.scheme.lower() not in ("http", "https") or not u.netloc: sys.exit(f"REFUSE: only http and https addresses are read, not '{u.scheme or url}'.")
+    polite_wait(u.netloc.lower().split(":")[0], CACHE / "_web")
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": f"readthisplz/{__version__} (reading a page for its user)"}), timeout=60) as r:
             data = r.read(URL_MAX + 1); ctype = r.headers.get_content_type(); final = r.geturl()
@@ -659,20 +760,20 @@ def tail_third(t: str) -> str:
     w = norm(t).split(" ")
     return " ".join(w[len(w) * 2 // 3:])
 
-def mark_one(outdir, d, cid, quote, gist):
+def mark_one(outdir, d, cid, quote, gist, check_order=True, apply=True):
     """Return an error string, or None after recording. Caller saves."""
     e = next((c for c in d["chunks"] if c["id"] == cid), None)
     if not e: return f"no chunk {cid}"
     i = d["chunks"].index(e)
     prev = [c["id"] for c in d["chunks"][:i] if not c["quote"]]
-    if prev: return f"read in order. Unmarked earlier chunks: {', '.join(prev[:5])}"
+    if prev and check_order: return f"read in order. Unmarked earlier chunks: {', '.join(prev[:5])}"
     q = norm(quote)
-    if any(c["quote"] == q for c in d["chunks"] if c is not e): return "this quote is already used for another chunk"
+    if any(c["quote"].lower() == q.lower() for c in d["chunks"] if c is not e): return "this quote is already used for another chunk"
     if len(q.split()) < MIN_QUOTE_WORDS: return f"quote under {MIN_QUOTE_WORDS} words"
-    if q not in tail_third(chunk_text(outdir, cid)):
+    if q.lower() not in tail_third(chunk_text(outdir, cid)).lower():       # letter case may differ: the words must match
         return "quote is not verbatim from the LAST THIRD of the chunk. Read to the end, copy exactly."
     if len(norm(gist).split()) < 5: return "gist under 5 words"
-    e["quote"], e["gist"] = q, norm(gist)
+    if apply: e["quote"], e["gist"] = q, norm(gist)
     return None
 
 def cmd_mark(a):
@@ -681,17 +782,23 @@ def cmd_mark(a):
     save(a.outdir, d); print(f"{a.cid} marked")
 
 def cmd_markbatch(a):
-    """JSON list of {id, quote, gist}. Same checks per entry, in order. Stops at the first refusal; earlier entries stay saved."""
+    """JSON list of {id, quote, gist}. Every entry is checked and EVERY problem is reported at once. The good prefix is saved, in order."""
     raw = sys.stdin.read() if a.file == "-" else rtext(a.file)
     try: items = json.loads(raw)
     except ValueError as ex: sys.exit(f"REFUSE: bad JSON ({ex})")
-    d = load(a.outdir); ok = []
+    d = load(a.outdir)
+    problems = [(it.get("id", "?"), mark_one(a.outdir, d, it.get("id", ""), it.get("quote", ""), it.get("gist", ""), check_order=False, apply=False)) for it in items]
+    problems = [(i, e) for i, e in problems if e]
+    ok = []
     for it in items:
         err = mark_one(a.outdir, d, it.get("id", ""), it.get("quote", ""), it.get("gist", ""))
-        if err:
-            save(a.outdir, d); sys.exit(f"REFUSE at {it.get('id')}: {err}. Saved: {', '.join(ok) or 'none'}")
+        if err: break
         ok.append(it["id"])
-    save(a.outdir, d); print("marked: " + ", ".join(ok))
+    save(a.outdir, d)
+    if len(ok) < len(items):
+        lines = [f"  {i}: {e}" for i, e in problems] or ["  (the entries are valid but follow an unmarked or refused chunk)"]
+        sys.exit(f"REFUSE: {len(items) - len(ok)} of {len(items)} not saved. Saved: {', '.join(ok) or 'none'}. Problems found in ALL entries:\n" + "\n".join(lines) + "\nFix them and send only the unsaved entries again.")
+    print("marked: " + ", ".join(ok))
 
 def cmd_next(a):
     d = load(a.outdir); todo = [c for c in d["chunks"] if not c["quote"]][: max(a.n, 1)]
@@ -718,7 +825,7 @@ def cmd_verify(a):
     for n in a.notes:
         t = rtext(n)
         for q, cid in CITE.findall(t):
-            if cid not in ids or norm(q) not in norm(chunk_text(a.outdir, cid)): bad.append(f"{n}: quote not verbatim in {cid}: {q[:50]}")
+            if cid not in ids or norm(q).lower() not in norm(chunk_text(a.outdir, cid)).lower(): bad.append(f"{n}: quote not verbatim in {cid}: {q[:50]}")
         for r in REF.findall(t):
             if r not in ids: bad.append(f"{n}: cites missing chunk {r}")
         un = unread(a.outdir, d)
@@ -729,7 +836,8 @@ def cmd_verify(a):
                 if e["label"] not in sect: bad.append(f"{n}: notes must list unread {e['label']} (p{e['page']}) after a line 'Not read:'")
     src = norm(" ".join(chunk_text(a.outdir, i) for i in sorted(ids))).replace(",", "")
     for n in a.notes:
-        body = re.sub(r"\([ct]\d{3}\)|\[\[[^\]]*\]\]|\b[ct]\d{3}\b", " ", rtext(n)).replace(",", "")
+        body = re.split(r"(?i)\bnot read:", rtext(n))[0]                  # the 'Not read:' list is bookkeeping, not a claim about the source
+        body = re.sub(r"\([ct]\d{3}\)|\[\[[^\]]*\]\]|\b[ct]\d{3}\b", " ", body).replace(",", "")
         for num in sorted(set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?%?(?![\w])", body))):
             if len(num.rstrip("%").replace(".", "")) >= 2 and num.rstrip("%") not in src and num not in a.allow:
                 bad.append(f"{n}: number {num} is not in the source (derived? pass --allow {num})")

@@ -81,7 +81,7 @@ If several files match, it lists them and asks. It never guesses.
 | Input | How it is read | Not read (named in the report) |
 | --- | --- | --- |
 | **PDF** | Text in reading order, plus a layout-mode chunk for every table page | Figures, equations, scans (see Constraints) |
-| **Web page**, URL or saved `.html` | Scripts, menus and tags removed. Title from `<title>`. | Images. Pages built by JavaScript. |
+| **Web page**, URL or saved `.html` | Uses the page's `<article>` or `<main>`. Menus, footers, buttons and "related articles" blocks are dropped. Tables become `[TABLE]` blocks. Code keeps its indentation. Image descriptions (alt text) appear as `[IMAGE: ...]`. | The images themselves (counted as "Images xN", NOT READ). Pages built by JavaScript. |
 | **DOCX** | Paragraphs in order, tables as `[TABLE]` blocks, footnotes | Embedded images, comments, tracked changes, headers and footers |
 | **PPTX** | Every slide in order, plus speaker notes | Embedded images, charts, animations |
 | **ODT** | Headings and paragraphs | Embedded images |
@@ -89,7 +89,7 @@ If several files match, it lists them and asks. It never guesses.
 | **RTF** | Text, with accents and quotes decoded. Formatting is dropped. | Tables, images |
 | **TXT, MD** | As is | |
 
-A URL is downloaded once into the cache folder (`_web`). `rtplz check <url>` downloads it again, so a changed page shows up as new content. Only `http` and `https` are fetched, up to 60 MB. Old `.doc`, `.ppt` and `.xls` files are not supported: save them as DOCX, PPTX or PDF first.
+A URL is downloaded once into the cache folder (`_web`). Requests to `arxiv.org` are spaced 15 seconds apart, as its `robots.txt` asks, even across separate runs. `rtplz check <url>` downloads it again, so a changed page shows up as new content. Only `http` and `https` are fetched, up to 60 MB. Old `.doc`, `.ppt` and `.xls` files are not supported: save them as DOCX, PPTX or PDF first.
 
 ## What happens on a read
 
@@ -113,7 +113,7 @@ A URL is downloaded once into the cache folder (`_web`). `rtplz check <url>` dow
 | `rtplz extract <file>` | Chunks the text and starts a read. Saved under the file hash. |
 | `rtplz next <hash> [-n 3]` | Prints the first unread chunk, or the first N. |
 | `rtplz mark <hash> <cid> --quote Q --gist G` | Records proof that the chunk was read. |
-| `rtplz mark-batch <hash> <json\|->` | Marks several chunks in one call. Same checks on each entry, in order. Stops at the first refusal. |
+| `rtplz mark-batch <hash> <json\|->` | Marks several chunks in one call. Same checks on each entry. Lists **every** problem at once. Saves the good entries before the first bad one. |
 | `rtplz render <hash>` | Renders figure and equation pages to PNG, with a random VIEW CODE stamped on each. |
 | `rtplz view <hash> <id> --code C --gist G` | Records that a figure or equation page was viewed. The code proves the image was opened. |
 | `rtplz limits <hash>` | Lists everything that needs an extra tool (image viewer, math OCR) and the known limits of this read. |
@@ -147,7 +147,7 @@ For saved web pages (`.html`), scripts, menus and tags are stripped before readi
 ## What you are getting
 
 **Checked by the script (the agent cannot fake these)**
-- Every text chunk was seen to its end: a verbatim quote from the last third, in order, never reused.
+- Every text chunk was seen to its end: a quote from the last third that matches the source word for word (letter case may differ), in order, never reused. A tiny last chunk is merged into the one before it.
 - Every quote and number in the notes exists in the source.
 - Every table, figure and equation page found is accounted for: read, viewed, or named under `Not read:`.
 - A figure counts as viewed only with the VIEW CODE printed on its page image. Where the figure has printed labels, the gist must also quote at least 2 of them.
