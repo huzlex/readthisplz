@@ -16,7 +16,7 @@
 """
 import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, unicodedata, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -1219,7 +1219,7 @@ def mark_one(outdir, d, cid, quote, gist, apply=True):
 def cmd_mark(a):
     d = load(a.outdir); err = mark_one(a.outdir, d, a.cid, a.quote, a.gist)
     if err: sys.exit(f"REFUSE: {err}")
-    save(a.outdir, d); print(f"{a.cid} marked")
+    save(a.outdir, d); print(f"{a.cid} marked" + ("\nALL CHUNKS MARKED. digest.md saved. Next: write notes, then verify." if write_digest(a.outdir, d) else ""))
 
 def cmd_markbatch(a):
     """JSON list of {id, quote, gist}. Every VALID entry is saved. Only the bad ones are listed, each with its reason. Order does not matter:
@@ -1233,7 +1233,7 @@ def cmd_markbatch(a):
         (bad.append((it.get("id", "?"), err)) if err else saved.append(it["id"]))
     save(a.outdir, d)
     if bad: sys.exit(f"REFUSE: {len(bad)} of {len(items)} not saved. Saved: {', '.join(saved) or 'none'}.\n" + "\n".join(f"  {i}: {e}" for i, e in bad) + "\nFix only these and send them again.")
-    print("marked: " + ", ".join(saved))
+    print("marked: " + ", ".join(saved) + ("\nALL CHUNKS MARKED. digest.md saved. Next: write notes, then verify." if write_digest(a.outdir, d) else ""))
 
 def cmd_next(a):
     d = load(a.outdir); todo = [c for c in d["chunks"] if not c["quote"]][: max(a.n, 1)]
@@ -1241,6 +1241,42 @@ def cmd_next(a):
     for e in todo:
         t = chunk_text(a.outdir, e["id"]); print(f"--- {e['id']} ({e['words']} words) ---"); print(t); print(f"--- END {e['id']}: quote 6+ words from the last third. {tail_hint(t)} ---")
     print("Now mark each shown chunk: rtplz mark-batch <hash> - with a JSON list of {id, quote, gist}.")
+
+BATCH_CHARS = 24000       # one `read` call shows chunks until this many characters. One tool call per batch, not per chunk.
+
+def digest_text(outdir, d) -> str:
+    m = json.loads(rtext(pathlib.Path(outdir) / "meta.json")); n_done, n = coverage(d)
+    rows = [f"{c['id']}: {c['gist']}" for c in d["chunks"] if c["quote"]]
+    head = f"# {m['title']}\nhash {pathlib.Path(outdir).name} | {describe(m)} | read {n_done}/{n} chunks, every one proved by a quote\n"
+    return head + "\n".join(rows) + "\n\n" + (limits_text(outdir, d) or "No tables, figures or equations were inventoried.\n")
+
+def write_digest(outdir, d):
+    if coverage(d)[0] == len(d["chunks"]): wtext(pathlib.Path(outdir) / "digest.md", digest_text(outdir, d)); return True
+    return False
+
+def cmd_digest(a):
+    hits = [d for d in CACHE.glob(a.target + "*") if (d / "ledger.json").exists()] if CACHE.is_dir() and re.fullmatch(r"[0-9a-f]{6,64}", a.target) else []
+    out = str(hits[0]) if len(hits) == 1 else str(CACHE / sha_of(find_file(a.target, allow_dir=True))[:16])
+    if not (pathlib.Path(out) / "ledger.json").exists(): sys.exit("REFUSE: not read yet. Run: rtplz read " + a.target)
+    d = load(out)
+    if not write_digest(out, d): sys.exit(f"REFUSE: read {coverage(d)[0]}/{len(d['chunks'])} chunks. Finish with: rtplz read {a.target}")
+    print(rtext(pathlib.Path(out) / "digest.md"), end="")
+
+def cmd_read(a):
+    """One entry point. Not read: extract, then show the next batch. Partly read: show the next batch. Fully read: show the digest and stop."""
+    src = find_file(a.source, allow_dir=True); out = CACHE / sha_of(src)[:16]
+    if not (out / "ledger.json").exists():
+        cmd_extract(argparse.Namespace(file=a.source, outdir=None, force=False, layout=False, tables="read", figure_text="on", equation_text="on", visual=False))
+    d = load(out); todo = [c for c in d["chunks"] if not c["quote"]]
+    if not todo:
+        write_digest(out, d)
+        print("ALREADY READ. Do not read this source again. Answer from the digest. For detail: rtplz recall <words>.\n"); print(rtext(out / "digest.md"), end=""); return
+    size = 0
+    for e in todo:
+        t = chunk_text(out, e["id"])
+        if size and size + len(t) > BATCH_CHARS: break
+        size += len(t); print(f"--- {e['id']} ({e['words']} words) ---"); print(t); print(f"--- END {e['id']}: {tail_hint(t)} ---")
+    print(f"Mark every chunk shown: rtplz mark-batch {out.name} - with JSON [{{\"id\",\"quote\",\"gist\"}}]. Then run: rtplz read {a.source}")
 
 def cmd_status(a):
     d = load(a.outdir); done = [c for c in d["chunks"] if c["quote"]]
@@ -1408,6 +1444,8 @@ def main():
     x = s.add_parser("help", help="detail on demand: formats, quotes, notes, limits, troubleshooting"); x.add_argument("topic", nargs="?"); x.set_defaults(f=cmd_help)
     x = s.add_parser("install", help="install the skill (default: Claude Code, with the /rtplz command)"); x.add_argument("--agent", choices=["claude", *AGENT_DIRS], default="claude"); x.add_argument("--to", help="only write SKILL.md into <dir>/readthisplz/"); x.set_defaults(f=cmd_install)
     x = s.add_parser("extract"); x.add_argument("file"); x.add_argument("outdir", nargs="?"); x.add_argument("--force", action="store_true"); x.add_argument("--layout", action="store_true", help="whole document in layout mode"); x.add_argument("--tables", choices=["read", "skip"], default="read"); x.add_argument("--figure-text", choices=["on", "off"], default="on", help="read the text printed inside figures"); x.add_argument("--equation-text", choices=["on", "off"], default="on", help="read equations as layout text"); x.add_argument("--visual", action="store_true", help="render figure/equation pages to PNG with a view code"); x.set_defaults(f=cmd_extract)
+    x = s.add_parser("read", help="read a source: extract, then one batch per call; when done, print the digest"); x.add_argument("source"); x.set_defaults(f=cmd_read)
+    x = s.add_parser("digest", help="print the saved digest of a fully read source"); x.add_argument("target", help="file name or hash"); x.set_defaults(f=cmd_digest)
     x = s.add_parser("limits"); x.add_argument("outdir", metavar="hash"); x.set_defaults(f=cmd_limits)
     x = s.add_parser("render"); x.add_argument("outdir", metavar="hash"); x.set_defaults(f=cmd_render)
     x = s.add_parser("view"); x.add_argument("outdir", metavar="hash"); x.add_argument("eid"); x.add_argument("--code", required=True); x.add_argument("--gist", required=True); x.set_defaults(f=cmd_view)
@@ -1422,7 +1460,7 @@ def main():
     x = s.add_parser("verify"); x.add_argument("outdir", metavar="hash"); x.add_argument("notes", nargs="*"); x.add_argument("--allow", action="append", default=[]); x.add_argument("--strict", action="store_true", help="fail (not warn) when the notes skip a third of the document"); x.set_defaults(f=cmd_verify)
     x = s.add_parser("vault"); x.add_argument("outdir", metavar="hash"); x.add_argument("vaultdir"); x.add_argument("--keywords"); x.set_defaults(f=cmd_vault)
     a = p.parse_args()
-    if a.cmd not in ("extract", "check", "scan", "list", "recall", "doctor", "install", "help"): a.outdir = resolve(a.outdir)
+    if a.cmd not in ("extract", "check", "scan", "list", "recall", "doctor", "install", "help", "read", "digest"): a.outdir = resolve(a.outdir)
     a.f(a)
 
 if __name__ == "__main__": main()

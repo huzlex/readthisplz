@@ -152,6 +152,8 @@ Chinese, Japanese and Korean work, as do Russian, Greek, accented Latin text and
 | `rtplz install [--to dir]` | Installs the skill and the `/rtplz` command. |
 | `rtplz check <file>` | NEW, CACHED-COMPLETE, or CACHED-PARTIAL. Also lists same-title files with different bytes. |
 | `rtplz scan <folder>` | Finds papers, groups same-title files, shows version evidence and what is new. |
+| `rtplz read <source>` | The one command to remember. Extracts if new, shows one batch per call, and prints the digest once the source is fully read. A read source is never shown again. |
+| `rtplz digest <file or hash>` | Prints the saved digest: one proved line per chunk, plus what was not read. |
 | `rtplz extract <file>` | Chunks the text and starts a read. Saved under the file hash. |
 | `rtplz next <hash> [-n 3]` | Prints the first unread chunk, or the first N. |
 | `rtplz mark <hash> <cid> --quote Q --gist G` | Records proof that the chunk was read. |
