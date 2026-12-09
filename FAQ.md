@@ -170,3 +170,24 @@ On one 10,800-word paper the list was 1,607 words (15%).
 ## How do I read a source only once?
 
 Run `rtplz read <source>`. When every chunk is marked, the tool saves `digest.md`: one proved gist per chunk, plus what was not read. The next `rtplz read <source>` prints `ALREADY READ` and the digest, not the text. Same bytes, same answer. Changed bytes start a new read.
+
+## What does readthisplz leave out, and why?
+
+Everything left out is named under `Not read:` in the notes, and `verify` fails if the notes do not name it. Nothing is dropped silently.
+
+| Left out | Why | How to include it |
+|---|---|---|
+| Reference list at the end | It holds citations, not claims of this source. On one paper it was 15% of the words. | `extract --force --refs read` |
+| Pictures: figure shapes, trends, colours | Text extraction cannot see them. Only the text printed inside a figure is read. | `extract --visual`, then open each image and run `view` |
+| Equation structure | Equation pages are read as layout text. Symbols, signs and fractions can be lost. Treat them as unverified. | View the page image |
+| Images, audio, video | There is no text layer. Give a transcript. | Add a transcript file |
+| Scanned PDFs | Under 200 words of text means no text layer. The tool refuses instead of faking a read. | Run OCR first |
+| Pages built by JavaScript | The saved HTML has no text. The tool refuses. | Save a rendered copy |
+| Archives (zip, tar) | They may hold anything. | Unpack, then read the folder |
+| Secrets in repos (`.env`, keys, tokens) | A read must never copy a credential into notes. | Not available on purpose |
+| Generated and binary files in repos | They hold no author intent. | Name the file directly |
+| Sheets over 20,000 rows | A silent cut would fake coverage. | Raise `RR_MAX_ROWS` on purpose |
+| Sources over 300,000 words | A partial read would fake coverage. | Split it, or raise `RR_MAX_WORDS` on purpose |
+| Captions the detector missed | Detection uses caption text and heuristics. Raster-only and tiny items can be missed. | The tool prints `WARN possible captions not matched` |
+
+What a passing `verify` proves: every chunk was quoted from its last third, every quote exists, every number is in the cited chunk, and every unread item is named. It proves the process ran. It does not prove the notes are good.
