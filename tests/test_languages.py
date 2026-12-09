@@ -63,17 +63,17 @@ class L(unittest.TestCase):
         out, h, led = self.read("zh.txt", zh(120)); t = self.chunk(h)
         for c in led["chunks"]:
             tail = (h / "chunks" / f"{c['id']}.txt").read_text(encoding="utf-8").replace("\n", "")[-20:]; self.assertEqual(self.mark(h, c["id"], tail).returncode, 0)
-        n = self.d / "n.md"; n.write_text("第10节的准确率提高了30%（c001）。\n")          # the source says 30％ with a FULL-WIDTH percent sign
+        n = self.d / "n.md"; n.write_text("第10节的准确率提高了30%（c001）。\n", encoding="utf-8")          # the source says 30％ with a FULL-WIDTH percent sign
         self.assertEqual(self.rr("verify", str(h), str(n)).returncode, 0, self.rr("verify", str(h), str(n)).stdout)
-        n.write_text("第10节的准确率提高了7777%（c001）。\n"); bad = self.rr("verify", str(h), str(n)); self.assertNotEqual(bad.returncode, 0); self.assertIn("7777", bad.stdout)      # a number glued to Chinese characters is still checked
+        n.write_text("第10节的准确率提高了7777%（c001）。\n", encoding="utf-8"); bad = self.rr("verify", str(h), str(n)); self.assertNotEqual(bad.returncode, 0); self.assertIn("7777", bad.stdout)      # a number glued to Chinese characters is still checked
 
     def test_full_width_digits_in_the_source_match_ascii_digits_in_the_notes(self):
         body = zh(40) + "实验表明准确率增长了４２％，样本量达到１２５０个。" + zh(2)
         out, h, led = self.read("fw.txt", body)
         for c in led["chunks"]: self.assertEqual(self.mark(h, c["id"], (h / "chunks" / f"{c['id']}.txt").read_text(encoding="utf-8").replace("\n", "")[-20:]).returncode, 0)
         cid = [c["id"] for c in led["chunks"] if "４２" in (h / "chunks" / f"{c['id']}.txt").read_text(encoding="utf-8")][0]
-        n = self.d / "fw.md"; n.write_text(f"准确率增长了42%，样本量为1,250（{cid}）。\n"); r = self.rr("verify", str(h), str(n)); self.assertEqual(r.returncode, 0, r.stdout)
-        n.write_text(f"准确率增长了43%（{cid}）。\n"); self.assertNotEqual(self.rr("verify", str(h), str(n)).returncode, 0)
+        n = self.d / "fw.md"; n.write_text(f"准确率增长了42%，样本量为1,250（{cid}）。\n", encoding="utf-8"); r = self.rr("verify", str(h), str(n)); self.assertEqual(r.returncode, 0, r.stdout)
+        n.write_text(f"准确率增长了43%（{cid}）。\n", encoding="utf-8"); self.assertNotEqual(self.rr("verify", str(h), str(n)).returncode, 0)
 
     def test_floors_count_characters_for_chinese(self):
         ok = self.d / "ok.txt"; ok.write_text(zh(3), encoding="utf-8"); self.assertEqual(self.rr("extract", str(ok)).returncode, 0)          # ~100 characters is enough for a page
