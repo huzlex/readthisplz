@@ -44,10 +44,12 @@ It lists what is found and what is missing, and prints the exact install command
 
 ```sh
 rtplz install                          # Claude Code: adds /readthisplz and /rtplz
-rtplz install --to ~/my-agent/skills   # another agent: writes only SKILL.md into <dir>/readthisplz/
+rtplz install --agent agents           # Codex, Gemini CLI, Cursor, Copilot, OpenCode: ~/.agents/skills (shared folder)
+rtplz install --agent gemini           # or: codex, cursor (Gemini: ~/.gemini/skills, Cursor: ~/.cursor/skills)
+rtplz install --to ~/my-agent/skills   # any other agent: writes only SKILL.md into <dir>/readthisplz/
 ```
 
-Start a new agent session. Then type `/rtplz <file>`. Any agent with a shell can also run `rtplz --help` and use the commands directly.
+Start a new agent session. Then type `/rtplz <file>`. Any agent with a shell can also run `rtplz --help` and use the commands directly. The `--agent` folders follow each agent's published docs. **I have not run readthisplz inside Codex, Gemini CLI or Cursor**, so treat them as untested. The `/rtplz` alias is Claude Code only.
 
 **Update:** run the step 2 command again with `pip install -U ...`.
 **Remove:** `pip uninstall readthisplz`. Then delete `~/.claude/skills/readthisplz`, `~/.claude/commands/rtplz.md` and, if you want the saved reads gone, `~/.claude/readthisplz-cache`.

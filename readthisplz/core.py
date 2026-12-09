@@ -585,11 +585,22 @@ def cmd_doctor(a):
     print("\nAll required parts found. Next: rtplz install" if not bad else "\nFix the MISSING items, then run: rtplz doctor")
     sys.exit(1 if bad else 0)
 
+AGENT_DIRS = {                      # per the agents' published docs; NOT tested inside those agents
+    "agents": (".agents", "skills"),   # shared folder: Codex, Gemini CLI, Cursor, Copilot, OpenCode
+    "codex": (".agents", "skills"),
+    "gemini": (".gemini", "skills"),
+    "cursor": (".cursor", "skills"),
+}
+
 def cmd_install(a):
     data = pathlib.Path(__file__).parent / "data"
     if a.to:
         dest = pathlib.Path(a.to).expanduser() / "readthisplz"; dest.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(data / "SKILL.md", dest / "SKILL.md"); print(f"skill file written: {dest / 'SKILL.md'}")
+    elif a.agent in AGENT_DIRS:
+        dest = pathlib.Path.home().joinpath(*AGENT_DIRS[a.agent]) / "readthisplz"; dest.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(data / "SKILL.md", dest / "SKILL.md")
+        print(f"skill file written for {a.agent}: {dest / 'SKILL.md'}\nStart a new session. This path follows the agent's docs. It is NOT tested inside {a.agent}.")
     else:
         home = pathlib.Path.home() / ".claude"; sk = home / "skills" / "readthisplz"; cm = home / "commands"
         sk.mkdir(parents=True, exist_ok=True); cm.mkdir(parents=True, exist_ok=True)
@@ -602,7 +613,7 @@ def main():
     p.add_argument("--version", action="version", version=f"rtplz {__version__}")
     s = p.add_subparsers(dest="cmd", required=True)
     x = s.add_parser("doctor", help="check Python, poppler and Pillow; print install steps"); x.set_defaults(f=cmd_doctor)
-    x = s.add_parser("install", help="install the skill and /rtplz command for Claude Code"); x.add_argument("--to", help="only write SKILL.md into <dir>/readthisplz/ (other agents)"); x.set_defaults(f=cmd_install)
+    x = s.add_parser("install", help="install the skill (default: Claude Code, with the /rtplz command)"); x.add_argument("--agent", choices=["claude", *AGENT_DIRS], default="claude"); x.add_argument("--to", help="only write SKILL.md into <dir>/readthisplz/"); x.set_defaults(f=cmd_install)
     x = s.add_parser("extract"); x.add_argument("file"); x.add_argument("outdir", nargs="?"); x.add_argument("--force", action="store_true"); x.add_argument("--layout", action="store_true", help="whole document in layout mode"); x.add_argument("--tables", choices=["read", "skip"], default="read"); x.add_argument("--visual", action="store_true", help="render figure/equation pages to PNG with a view code"); x.set_defaults(f=cmd_extract)
     x = s.add_parser("limits"); x.add_argument("outdir"); x.set_defaults(f=cmd_limits)
     x = s.add_parser("render"); x.add_argument("outdir"); x.set_defaults(f=cmd_render)

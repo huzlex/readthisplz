@@ -20,6 +20,17 @@ class P(unittest.TestCase):
         r = self.rr("install", "--to", str(self.d / "agentskills")); self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([p.name for p in (self.d / "agentskills" / "readthisplz").iterdir()], ["SKILL.md"])
 
+    def test_install_per_agent_writes_only_to_that_agents_folder(self):
+        expect = {"agents": ".agents/skills", "codex": ".agents/skills", "gemini": ".gemini/skills", "cursor": ".cursor/skills"}
+        for agent, rel in expect.items():
+            home = self.d / agent; env = {**self.env, "HOME": str(home), "USERPROFILE": str(home)}
+            r = subprocess.run([*CMD, "install", "--agent", agent], capture_output=True, text=True, encoding="utf-8", env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            f = home.joinpath(*rel.split("/")) / "readthisplz" / "SKILL.md"
+            self.assertTrue(f.read_text(encoding="utf-8").startswith("---\nname: readthisplz"), agent)
+            self.assertIn("NOT tested inside", r.stdout)
+            top = sorted(p.name for p in home.iterdir()); self.assertEqual(top, [rel.split("/")[0]], agent)   # nothing else created
+
     def test_installed_skill_text_calls_rtplz_not_a_script_path(self):
         t = (ROOT / "readthisplz" / "data" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("`rtplz`", t); self.assertNotIn("scripts/rr.py", t); self.assertNotIn("python3 <skill", t)
