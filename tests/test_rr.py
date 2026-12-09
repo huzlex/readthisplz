@@ -1,10 +1,12 @@
+try: from tests.helpers import cli
+except ImportError: from helpers import cli
 import os, pathlib, subprocess, sys, tempfile, unittest, json
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 os.environ["PYTHONPATH"] = str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")   # subprocesses can import the package
 CMD = [sys.executable, "-m", "readthisplz"]
 CORE = ROOT / "readthisplz" / "core.py"
 
-def rr(*a): return subprocess.run([*CMD, *a], capture_output=True, text=True, encoding="utf-8")
+def rr(*a): return cli([*a])
 DOC = "\n\n".join(" ".join(f"w{n}x{i}" for i in range(250)) for n in range(8))
 
 class T(unittest.TestCase):

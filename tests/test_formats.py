@@ -1,3 +1,5 @@
+try: from tests.helpers import cli
+except ImportError: from helpers import cli
 import http.server, json, os, pathlib, subprocess, sys, tempfile, threading, unittest, zipfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 os.environ["PYTHONPATH"] = str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")
@@ -58,7 +60,7 @@ class Serve:
 class F(unittest.TestCase):
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp()); self.env = {**os.environ, "RR_CACHE": str(self.d / "cache")}
-    def rr(self, *a): return subprocess.run([*CMD, *a], capture_output=True, text=True, encoding="utf-8", env=self.env)
+    def rr(self, *a): return cli([*a], env=self.env)
     def work(self, out): return pathlib.Path(self.env["RR_CACHE"]) / [l for l in out.splitlines() if l.startswith("work dir:")][0].split("work dir:")[1].strip().replace(chr(92), "/").split("/")[-1]
     def chunk(self, h, i=1): return (h / "chunks" / f"c{i:03d}.txt").read_text(encoding="utf-8")
 

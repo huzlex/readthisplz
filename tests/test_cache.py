@@ -1,3 +1,5 @@
+try: from tests.helpers import cli
+except ImportError: from helpers import cli
 import json, os, pathlib, subprocess, sys, tempfile, unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 os.environ["PYTHONPATH"] = str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")   # subprocesses can import the package
@@ -11,7 +13,7 @@ class C(unittest.TestCase):
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp()); self.cache = self.d / "cache"
         self.env = {**os.environ, "RR_CACHE": str(self.cache)}
-    def rr(self, *a): return subprocess.run([*CMD, *a], capture_output=True, text=True, encoding="utf-8", env=self.env)
+    def rr(self, *a): return cli([*a], env=self.env)
     def paper(self, name, text): p = self.d / name; p.write_text(text); return str(p)
     def read_all(self, f):
         r = self.rr("extract", f); self.assertEqual(r.returncode, 0, r.stderr)
@@ -59,7 +61,7 @@ class C(unittest.TestCase):
         out = self.rr("scan", str(self.d)).stdout
         self.assertIn("2 DIFFERENT VERSIONS", out); self.assertIn("[CACHED", out); self.assertIn("NEW", out)
 
-    def rr_in(self, cwd, *a): return subprocess.run([*CMD, *a], capture_output=True, text=True, encoding="utf-8", env=self.env, cwd=cwd)
+    def rr_in(self, cwd, *a): return cli([*a], env=self.env, cwd=cwd)
     def test_name_without_extension_finds_the_file(self):
         self.paper("my-paper.txt", TITLE + body("a"))
         r = self.rr_in(self.d, "check", "my-paper"); self.assertEqual(r.returncode, 0, r.stderr); self.assertIn("NEW", r.stdout)

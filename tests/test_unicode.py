@@ -1,3 +1,5 @@
+try: from tests.helpers import cli
+except ImportError: from helpers import cli
 import importlib.util, json, os, pathlib, re, subprocess, sys, tempfile, unicodedata, unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 os.environ["PYTHONPATH"] = str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")
@@ -53,11 +55,11 @@ class U(unittest.TestCase):
     def test_invisible_characters_are_removed_and_reported_and_do_not_break_quotes(self):
         d = pathlib.Path(tempfile.mkdtemp()); env = {**os.environ, "RR_CACHE": str(d / "c")}
         body = " ".join(f"p{i}" for i in range(300)) + " the infra­structure plan is non​-bypassable by﻿ design today‎ and tomorrow"
-        (d / "i.txt").write_text(body, encoding="utf-8"); r = subprocess.run([*CMD, "extract", str(d / "i.txt")], capture_output=True, text=True, encoding="utf-8", env=env)
+        (d / "i.txt").write_text(body, encoding="utf-8"); r = cli(["extract", str(d / "i.txt")], env=env)
         self.assertIn("removed 4 invisible characters", r.stdout)
         h = pathlib.Path(env["RR_CACHE"]) / [l for l in r.stdout.splitlines() if l.startswith("work dir:")][0].split("work dir:")[1].strip().replace(chr(92), "/").split("/")[-1]
         txt = (h / "chunks" / "c001.txt").read_text(encoding="utf-8"); self.assertNotIn("­", txt); self.assertNotIn("​", txt); self.assertIn("infrastructure", txt)
-        m = subprocess.run([*CMD, "mark", str(h), "c001", "--quote", "the infrastructure plan is non-bypassable by design today", "--gist", "invisible marks must not matter"], capture_output=True, text=True, encoding="utf-8", env=env)
+        m = cli(["mark", str(h), "c001", "--quote", "the infrastructure plan is non-bypassable by design today", "--gist", "invisible marks must not matter"], env=env)
         self.assertEqual(m.returncode, 0, m.stderr)
 
     def test_decomposed_hangul_and_accents_are_composed_and_still_match(self):
@@ -73,6 +75,6 @@ class U(unittest.TestCase):
     def test_private_use_glyphs_are_reported(self):
         d = pathlib.Path(tempfile.mkdtemp()); env = {**os.environ, "RR_CACHE": str(d / "c")}
         (d / "p.txt").write_text(" ".join(f"w{i}" for i in range(300)) + " " + "" * 30, encoding="utf-8")
-        r = subprocess.run([*CMD, "extract", str(d / "p.txt")], capture_output=True, text=True, encoding="utf-8", env=env); self.assertIn("private-use characters", r.stdout)
+        r = cli(["extract", str(d / "p.txt")], env=env); self.assertIn("private-use characters", r.stdout)
 
 if __name__ == "__main__": unittest.main()

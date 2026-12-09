@@ -16,7 +16,7 @@
 """
 import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, unicodedata, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -217,6 +217,23 @@ def load_text(p: pathlib.Path) -> str:
         return r.stdout
     return rtext(p)
 
+REF_HEAD = re.compile(r"(?im)^[ \t]*(?:\d+\.?[ \t]+)?(references|bibliography|works cited|literature cited|literatur|参考文献|参考资料|参照文献|참고문헌|참고 문헌)[ \t]*:?[ \t]*$")
+REF_ITEM = re.compile(r"(?m)^[ \t]*\[(\d{1,3})\][ \t]+\S")
+
+def split_refs(text: str):
+    """(body, reference_text). The reference list is cut off only when it is the clear tail: a heading, or a run of [n] entries, in the last 45%, 150+ words."""
+    n = len(text); cut = None
+    for m in REF_HEAD.finditer(text):
+        if m.start() > n * 0.55: cut = m.start()                          # the LAST such heading wins
+    if cut is None:
+        items = [m for m in REF_ITEM.finditer(text) if m.start() > n * 0.55]
+        first = next((m for m in items if m.group(1) == "1"), None)
+        if first and len(items) >= 5: cut = first.start()
+    if cut is None: return text, ""
+    tail = text[cut:]
+    if ulen(tail) < 150: return text, ""
+    return text[:cut].rstrip(), tail
+
 def split_long(para: str) -> list[str]:
     if ulen(para) <= CHUNK_WORDS:
         return [para]
@@ -281,6 +298,8 @@ def cmd_extract(a):
     if pua > max(5, 0.002 * len(text)): warn.append(f"{pua} private-use characters: an icon font or glyphs the PDF could not map to text. Those symbols are not readable here.")
     if text.count("\ufffd") > max(5, 0.005 * len(text)): warn.append("many unmapped characters (U+FFFD). For Chinese, Japanese or Korean PDFs install poppler-data (Linux: apt install poppler-data), then extract again.")
     for w in warn: print("WARN", w)
+    refs = ""
+    if a.refs == "skip": text, refs = split_refs(text)
     chunks = chunk(text); prose = len(chunks); els = []; tchunks = []; fchunks = []; qchunks = []
     if src.is_dir(): els = bundle_cached(src)["elements"]
     if src.suffix.lower() in OFFICE: els = doc_elements(src)
@@ -297,6 +316,7 @@ def cmd_extract(a):
         if a.tables == "read": tchunks = table_chunks(src, els)
         fchunks = figure_text_chunks(src, els) if a.figure_text == "on" else []
         qchunks = equation_text_chunks(src, els) if a.equation_text == "on" else []
+    if refs: els = els + [{"id": "R01", "kind": "skipped", "label": "Reference list", "page": 0, "no_render": True, "why": f"{ulen(refs):,} words skipped on purpose: they carry no claims of this source. Read them with: extract --force --refs read"}]
     ids = [f"c{i:03d}" for i in range(1, prose + 1)] + [f"t{i:03d}" for i in range(1, len(tchunks) + 1)] + [f"f{i:03d}" for i in range(1, len(fchunks) + 1)] + [f"q{i:03d}" for i in range(1, len(qchunks) + 1)]
     allc = chunks + tchunks + fchunks + qchunks
     for cid, c in zip(ids, allc): wtext(out / "chunks" / f"{cid}.txt", c)
@@ -312,7 +332,7 @@ def cmd_extract(a):
     if a.visual and els: render_pages(out, d, str(src.resolve())); save(out, d)
     print(f"{len(allc)} chunks ({prose} text + {len(tchunks)} table pages + {len(fchunks)} figure texts + {len(qchunks)} equation texts), {d['words']} words. Read and mark each.")
     print_elements(out, d)
-    if els and not a.visual and any(e["kind"] != "table" for e in els):
+    if els and not a.visual and any(e["kind"] not in ("table", "skipped") for e in els):
         print("figures/equations: NOT READ until you run: render, open each image, then view. Notes must list them under 'Not read:'.")
 
 
@@ -1002,16 +1022,16 @@ def inventory(path: pathlib.Path) -> list[dict]:
     for e in els: n[e["kind"]] += 1; e["id"] = f"{pref[e['kind']]}{n[e['kind']]:02d}"
     return els
 
-NEEDS = {"skipped": "a separate decision (skipped on purpose: secrets, generated or binary files, other documents)", "figure": "an image-viewing tool (vision model)", "equation": "an image-viewing tool, or a math OCR tool",
+NEEDS = {"skipped": "a separate decision (skipped on purpose: the reference list, secrets, generated or binary files, other documents)", "figure": "an image-viewing tool (vision model)", "equation": "an image-viewing tool, or a math OCR tool",
          "table": "an image-viewing tool (optional: confirms row/column alignment)"}
 
 
-def crop_text(path: pathlib.Path, pg: int, box) -> str:
+def crop_text(path: pathlib.Path, pg: int, box, limit: int = 6000) -> str:
     """Layout-mode text of one rectangle of one page. Keeps rows and columns aligned (axis ticks, heatmap cells, stacked sub/superscripts)."""
     x0, y0, x1, y1 = (int(v) for v in box)
     r = run(["pdftotext", "-layout", "-f", str(pg), "-l", str(pg), "-x", str(max(x0, 0)), "-y", str(max(y0, 0)), "-W", str(max(x1 - x0, 1)), "-H", str(max(y1 - y0, 1)), str(path), "-"])
     out = [re.sub(r"[ \t]{5,}", "    ", ln.rstrip()) for ln in r.stdout.splitlines() if ln.strip()]
-    return "\n".join(out)[:6000]
+    return "\n".join(out)[:limit]
 
 def _merge_boxes(boxes, gap):
     """Union boxes that overlap once each is grown by gap points."""
@@ -1070,16 +1090,59 @@ def equation_text_chunks(path: pathlib.Path, els: list[dict]) -> list[str]:
             e["chunk"] = f"q{len(out):03d}"
     return out
 
-def table_chunks(path: pathlib.Path, els: list[dict]) -> list[str]:
-    """One layout-mode chunk per page that holds a table caption. Reading-order text scrambles table cells."""
-    out = []
+def table_column(L: dict, label: str):
+    """x-range of the column that holds the table caption: the full page, or one half of it."""
+    num = re.escape(label.split()[-1]); pw = L["w"]
+    cap = next((b for b in sorted(L["lines"], key=lambda b: (b[1], b[0])) if re.match(rf"(?i)^table\s*{num}\b", b[4])), None)
+    if not cap: return None
+    if (cap[2] - cap[0]) > pw * 0.55 or (cap[0] < pw * 0.4 and cap[2] > pw * 0.6): return (0, pw)
+    return (0, pw / 2 + 4) if (cap[0] + cap[2]) / 2 < pw / 2 else (pw / 2 - 4, pw)
+
+def table_slice(text: str, label: str):
+    """From the caption line down to the end of the table. The end is a gap of 2+ blank lines FOLLOWED BY a prose line (8+ words, single spaces).
+    A table with blank lines inside it therefore keeps going. None if the caption is not found."""
+    lines = text.splitlines(); num = re.escape(label.split()[-1])
+    start = next((i for i, ln in enumerate(lines) if re.match(rf"(?i)^\s*table\s*{num}\b", ln)), None)
+    if start is None: return None
+    end, blanks = len(lines), 0
+    for i in range(start + 1, len(lines)):
+        ln = lines[i]
+        if not ln.strip(): blanks += 1; continue
+        if re.match(r"(?i)^\s*(table|figure|fig\.)\s*\d", ln): end = i; break
+        if blanks >= 2 and len(ln.split()) >= 8 and not re.search(r"\S {3,}\S", ln.strip()): end = i; break
+        blanks = 0
+    top = start
+    if sum(1 for ln in lines[start + 1:end] if ln.strip()) < 3:         # caption BELOW its table: the rows are above the caption
+        blanks = 0
+        for i in range(start - 1, -1, -1):
+            ln = lines[i]
+            if not ln.strip(): blanks += 1; continue
+            if re.match(r"(?i)^\s*(table|figure|fig\.)\s*\d", ln): break
+            if blanks >= 2 and len(ln.split()) >= 8 and not re.search(r"\S {3,}\S", ln.strip()): break
+            blanks = 0; top = i
+    return "\n".join(lines[top:end]).rstrip()
+
+def table_chunks(path: pathlib.Path, els: list[dict], full_pages: bool = False) -> list[str]:
+    """One layout-mode chunk per table, cropped to its own region (caption plus rows). No clear region: the whole page, so nothing is lost."""
+    out = []; ld = None
     for pg in sorted({e["page"] for e in els if e["kind"] == "table"}):
-        t = run(["pdftotext", "-layout", "-f", str(pg), "-l", str(pg), str(path), "-"]).stdout
-        labs = ", ".join(e["label"] for e in els if e["kind"] == "table" and e["page"] == pg)
-        if len(t.split()) >= 20:
-            out.append(f"[TABLE PAGE {pg}: {labs}. Layout extraction keeps rows and columns aligned.]\n{t}")
-            for e in els:
-                if e["kind"] == "table" and e["page"] == pg: e["chunk"] = f"t{len(out):03d}"
+        mine = [e for e in els if e["kind"] == "table" and e["page"] == pg]; pieces = []
+        if not full_pages:
+            ld = ld or (INV_LD.get(str(path.resolve())) or layout_data(path))
+            for e in mine:
+                col = table_column(ld[pg - 1], e["label"]); t = ""
+                if col:
+                    x0, x1 = int(col[0]), int(col[1]); H = int(ld[pg - 1]["h"])
+                    raw = run(["pdftotext", "-layout", "-f", str(pg), "-l", str(pg), "-x", str(x0), "-y", "0", "-W", str(max(x1 - x0, 1)), "-H", str(H), str(path), "-"]).stdout
+                    t = table_slice(raw, e["label"]) or ""
+                if len(t.split()) >= 12: pieces.append(([e], f"[TABLE {e['label']}, page {pg}: cut from the page at the caption to the end of the table. Layout extraction keeps rows and columns aligned.]\n{t}"))
+                else: pieces = []; break
+        if not pieces:
+            t = run(["pdftotext", "-layout", "-f", str(pg), "-l", str(pg), str(path), "-"]).stdout
+            if len(t.split()) >= 20: pieces = [(mine, f"[TABLE PAGE {pg}: {', '.join(e['label'] for e in mine)}. Layout extraction keeps rows and columns aligned.]\n{t}")]
+        for es, text in pieces:
+            out.append(text)
+            for e in es: e["chunk"] = f"t{len(out):03d}"
     return out
 
 def render_pages(outdir, d, src: str):
@@ -1118,9 +1181,9 @@ def print_elements(outdir, d, limit=12):
     els = d.get("elements", [])
     if not els: return
     k = collections.Counter(e["kind"] for e in els); u = unread(outdir, d); un = collections.Counter(e["kind"] for e in u)
-    print("elements: " + " | ".join(f"{kind}s {k[kind]} (NOT READ {un[kind]})" for kind in ("table", "figure", "equation", "skipped") if k[kind]))
+    print("elements: " + " | ".join(f"{'skipped items' if kind == 'skipped' else kind + 's'} {k[kind]} (NOT READ {un[kind]})" for kind in ("table", "figure", "equation", "skipped") if k[kind]))
     rows = [e for e in u if "pending" not in element_status(outdir, d, e) and (e["kind"] != "table" or "skipped" in element_status(outdir, d, e))]     # pending chunks are just unread chunks
-    for e in rows[:limit]: print(f"  NOT READ {e['id']} {e['label']} p{e['page']}: {element_status(outdir, d, e)[:110]}")
+    for e in rows[:limit]: print(f"  NOT READ {e['id']} {e['label']}{' p' + str(e['page']) if e['page'] else ''}: {element_status(outdir, d, e)[:110]}")
     if len(rows) > limit: print(f"  ... +{len(rows) - limit} more NOT READ: " + ", ".join(e["label"] for e in rows[limit:])[:400] + ". Name every one under 'Not read:' in the notes.")
     if any(e["kind"] == "equation" for e in els): print("  note: equations lose symbols, signs and fractions in text. Treat equation text as UNVERIFIED until viewed.")
 
@@ -1133,7 +1196,7 @@ def limits_text(outdir, d) -> str:
         if "pending" in st or (e["kind"] == "table" and "skipped" not in st): continue     # pending chunk = just unread text, not a tool gap
         by[NEEDS[e["kind"]]].append(e)
     for need, es in by.items():
-        out.append(f"- {len(es)} item(s) need {need}: " + ", ".join(f"{e['label']} (p{e['page']})" for e in es[:25]) + (" ..." if len(es) > 25 else ""))
+        out.append(f"- {len(es)} item(s) need {need}: " + ", ".join(f"{e['label']}" + (f" (p{e['page']})" if e["page"] else "") for e in es[:25]) + (" ..." if len(es) > 25 else ""))
     part = [e for e in els if element_status(outdir, d, e).startswith("read as text")]
     if part: out.append(f"- Partly read: {sum(e['kind'] == 'figure' for e in part)} figure(s) and {sum(e['kind'] == 'equation' for e in part)} equation page(s) were read as TEXT only: " + ", ".join(e["label"] for e in part[:25]) + ". Shapes, trends, colours and exact math structure need an image viewer.")
     if any(e["kind"] == "equation" for e in els): out.append("- Equation text may have lost symbols, signs and fractions. Unverified until viewed.")
@@ -1266,7 +1329,7 @@ def cmd_read(a):
     """One entry point. Not read: extract, then show the next batch. Partly read: show the next batch. Fully read: show the digest and stop."""
     src = find_file(a.source, allow_dir=True); out = CACHE / sha_of(src)[:16]
     if not (out / "ledger.json").exists():
-        cmd_extract(argparse.Namespace(file=a.source, outdir=None, force=False, layout=False, tables="read", figure_text="on", equation_text="on", visual=False))
+        cmd_extract(argparse.Namespace(file=a.source, outdir=None, force=False, layout=False, refs="skip", tables="read", figure_text="on", equation_text="on", visual=False))
     d = load(out); todo = [c for c in d["chunks"] if not c["quote"]]
     if not todo:
         write_digest(out, d)
@@ -1443,7 +1506,7 @@ def main():
     x = s.add_parser("doctor", help="check Python, poppler and Pillow; print install steps"); x.set_defaults(f=cmd_doctor)
     x = s.add_parser("help", help="detail on demand: formats, quotes, notes, limits, troubleshooting"); x.add_argument("topic", nargs="?"); x.set_defaults(f=cmd_help)
     x = s.add_parser("install", help="install the skill (default: Claude Code, with the /rtplz command)"); x.add_argument("--agent", choices=["claude", *AGENT_DIRS], default="claude"); x.add_argument("--to", help="only write SKILL.md into <dir>/readthisplz/"); x.set_defaults(f=cmd_install)
-    x = s.add_parser("extract"); x.add_argument("file"); x.add_argument("outdir", nargs="?"); x.add_argument("--force", action="store_true"); x.add_argument("--layout", action="store_true", help="whole document in layout mode"); x.add_argument("--tables", choices=["read", "skip"], default="read"); x.add_argument("--figure-text", choices=["on", "off"], default="on", help="read the text printed inside figures"); x.add_argument("--equation-text", choices=["on", "off"], default="on", help="read equations as layout text"); x.add_argument("--visual", action="store_true", help="render figure/equation pages to PNG with a view code"); x.set_defaults(f=cmd_extract)
+    x = s.add_parser("extract"); x.add_argument("file"); x.add_argument("outdir", nargs="?"); x.add_argument("--force", action="store_true"); x.add_argument("--layout", action="store_true", help="whole document in layout mode"); x.add_argument("--tables", choices=["read", "skip"], default="read"); x.add_argument("--refs", choices=["skip", "read"], default="skip", help="skip the trailing reference list (named as not read)"); x.add_argument("--figure-text", choices=["on", "off"], default="on", help="read the text printed inside figures"); x.add_argument("--equation-text", choices=["on", "off"], default="on", help="read equations as layout text"); x.add_argument("--visual", action="store_true", help="render figure/equation pages to PNG with a view code"); x.set_defaults(f=cmd_extract)
     x = s.add_parser("read", help="read a source: extract, then one batch per call; when done, print the digest"); x.add_argument("source"); x.set_defaults(f=cmd_read)
     x = s.add_parser("digest", help="print the saved digest of a fully read source"); x.add_argument("target", help="file name or hash"); x.set_defaults(f=cmd_digest)
     x = s.add_parser("limits"); x.add_argument("outdir", metavar="hash"); x.set_defaults(f=cmd_limits)

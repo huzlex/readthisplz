@@ -1,3 +1,5 @@
+try: from tests.helpers import cli
+except ImportError: from helpers import cli
 import importlib.util, json, os, pathlib, subprocess, sys, tempfile, unittest
 
 def load_core_module():
@@ -45,7 +47,7 @@ class E(unittest.TestCase):
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp()); self.env = {**os.environ, "RR_CACHE": str(self.d / "cache")}
         self.pdf = self.d / "paper.pdf"; self.pdf.write_bytes(make_pdf(PAGES))
-    def rr(self, *a, stdin=None): return subprocess.run([*CMD, *a], capture_output=True, text=True, encoding="utf-8", env=self.env, input=stdin)
+    def rr(self, *a, stdin=None): return cli([*a], env=self.env, input=stdin)
     def extract(self, *flags):
         r = self.rr("extract", str(self.pdf), *flags); self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         return pathlib.Path(self.env["RR_CACHE"]) / [l for l in r.stdout.splitlines() if l.startswith("work dir:")][0].split("work dir:")[1].strip().replace(chr(92), "/").split("/")[-1], r.stdout
@@ -61,7 +63,7 @@ class E(unittest.TestCase):
 
     def test_table_page_becomes_a_layout_chunk_that_must_be_read(self):
         h, out = self.extract(); ids = [c["id"] for c in json.loads((h / "ledger.json").read_text())["chunks"]]
-        self.assertIn("t001", ids); self.assertIn("TABLE PAGE 2", (h / "chunks" / "t001.txt").read_text())
+        self.assertIn("t001", ids); self.assertTrue((h / "chunks" / "t001.txt").read_text().startswith("[TABLE Table 1, page 2:"))
         self.assertIn("1.5%", (h / "chunks" / "t001.txt").read_text())
         self.assertNotEqual(self.rr("status", str(h)).returncode, 0)      # table chunk unread -> incomplete
 
@@ -138,9 +140,10 @@ class E(unittest.TestCase):
     def test_extract_works_without_pillow_and_says_what_was_skipped(self):
         stub = self.d / "stub"; stub.mkdir(); (stub / "PIL.py").write_text("raise ImportError('blocked for test')\n")
         env = {**self.env, "PYTHONPATH": str(stub) + os.pathsep + str(ROOT)}
-        r = subprocess.run([*CMD, "extract", str(self.pdf)], capture_output=True, text=True, encoding="utf-8", env=env)
+        run = lambda *a: subprocess.run([sys.executable, "-m", "readthisplz", *a], capture_output=True, text=True, encoding="utf-8", env=env)      # a real process: Pillow is blocked at import
+        r = run("extract", str(self.pdf))
         self.assertEqual(r.returncode, 0, r.stderr); self.assertIn("Pillow not installed", r.stdout); self.assertIn("table", r.stdout)
-        v = subprocess.run([*CMD, "extract", str(self.pdf), "--visual", "--force"], capture_output=True, text=True, encoding="utf-8", env=env)
+        v = run("extract", str(self.pdf), "--visual", "--force")
         self.assertNotEqual(v.returncode, 0); self.assertIn("pip install pillow", v.stderr)
 
 

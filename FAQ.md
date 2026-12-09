@@ -161,3 +161,12 @@ Soft hyphens, zero-width spaces and similar marks split words in a way nobody se
 
 **What are private-use characters?**
 Code points that an icon font or an unmapped PDF font uses. They carry no meaning in plain text. If many appear, `extract` warns that those symbols cannot be read.
+
+## Why is the reference list not read?
+
+`extract` cuts a trailing reference list by default. It looks for a `References` or `Bibliography` heading (or `参考文献`, `참고문헌`) in the last 45% of the text, or a run of `[1] [2] ...` entries. It needs 150+ words. The list is named under `Not read:` as "Reference list", so `verify` makes the notes say so. To read it: `rtplz extract <file> --force --refs read`.
+On one 10,800-word paper the list was 1,607 words (15%).
+
+## How do I read a source only once?
+
+Run `rtplz read <source>`. When every chunk is marked, the tool saves `digest.md`: one proved gist per chunk, plus what was not read. The next `rtplz read <source>` prints `ALREADY READ` and the digest, not the text. Same bytes, same answer. Changed bytes start a new read.

@@ -1,3 +1,5 @@
+try: from tests.helpers import cli
+except ImportError: from helpers import cli
 import json, mailbox, os, pathlib, subprocess, sys, tempfile, unittest
 from email.message import EmailMessage
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -14,7 +16,7 @@ def make_msg(subject, body, attach=False):
 class T(unittest.TestCase):
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp()); self.env = {**os.environ, "RR_CACHE": str(self.d / "cache")}
-    def rr(self, *a, env=None): return subprocess.run([*CMD, *a], capture_output=True, text=True, encoding="utf-8", env=env or self.env)
+    def rr(self, *a, env=None): return cli([*a], env=env or self.env)
     def read(self, f):
         r = self.rr("extract", str(f)); self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         h = pathlib.Path(self.env["RR_CACHE"]) / [l for l in r.stdout.splitlines() if l.startswith("work dir:")][0].split("work dir:")[1].strip().replace(chr(92), "/").split("/")[-1]

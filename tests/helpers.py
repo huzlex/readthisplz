@@ -18,6 +18,29 @@ def run(*args, cache=None, stdin=""):
     finally: sys.argv, sys.stdin, core.CACHE = old
     return Result(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
 
+def cli(args, env=None, cwd=None, input=None):
+    """Like subprocess.run([python, -m, readthisplz, *args], env=env, cwd=cwd, input=input) but in this process.
+    Re-reads every setting the tool takes from the environment, and clears its per-run caches, so one test cannot leak into the next."""
+    out, err = io.StringIO(), io.StringIO(); code = 0
+    keep = (sys.argv, sys.stdin, os.environ.copy(), os.getcwd(), core.CACHE, core.MAX_WORDS, core.MAX_ROWS, core.INK_PCT)
+    if env is not None: os.environ.clear(); os.environ.update(env)
+    if cwd: os.chdir(cwd)
+    e = os.environ
+    core.CACHE = pathlib.Path(e.get("RR_CACHE", pathlib.Path.home() / ".claude" / "readthisplz-cache")); core.MAX_WORDS = int(e.get("RR_MAX_WORDS", "300000"))
+    core.MAX_ROWS = int(e.get("RR_MAX_ROWS", "20000")); core.INK_PCT = float(e.get("RR_INK_PCT", "2.0")); core.LAYOUT = False; core.INV_WARN.clear(); core.INV_LD.clear()
+    for k, v in vars(core).items():
+        if k.endswith("_CACHE") and isinstance(v, dict): v.clear()
+    sys.argv = ["rtplz", *map(str, args)]; sys.stdin = io.StringIO(input or "")
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try: core.main()
+            except SystemExit as x:
+                code = x.code if isinstance(x.code, int) else (0 if x.code is None else 1)
+                if isinstance(x.code, str): err.write(x.code + "\n")
+    finally:
+        sys.argv, sys.stdin = keep[0], keep[1]; os.chdir(keep[3]); os.environ.clear(); os.environ.update(keep[2]); core.CACHE, core.MAX_WORDS, core.MAX_ROWS, core.INK_PCT = keep[4:]
+    return Result(returncode=code, stdout=out.getvalue(), stderr=err.getvalue())
+
 class Case(unittest.TestCase):
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp()); self.cache = self.d / "cache"

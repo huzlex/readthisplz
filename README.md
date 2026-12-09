@@ -172,7 +172,7 @@ Chinese, Japanese and Korean work, as do Russian, Greek, accented Latin text and
 
 ## Tables, figures and equations
 
-- **Tables:** reading-order text scrambles table cells into one value per line. So each page with a table caption is also extracted in layout mode as a `tNNN` chunk. It costs extra tokens (paper 2 grew by about 60%). Use `extract --tables skip` to drop it. The tables are then listed as NOT READ.
+- **Tables:** reading-order text scrambles table cells into one value per line. So each table is also extracted in layout mode as a `tNNN` chunk, cut from its caption to the end of the table (not the whole page). If the end is not clear, the whole page is used, so nothing is lost. Use `--tables skip` to drop them.
 - **Figures:** text extraction sees only the caption. Run `extract --visual`, open each page image, read the code at its top, then `view`. This needs an agent that can look at images. Drawings with no caption are found by ink detection and listed as `Visual pN`.
 - **Equations:** text extraction flattens them. Fractions, roots, signs and subscripts can be lost. Equation pages are detected by a heuristic, listed, and treated as unverified until viewed.
 - **Notes must say what was not read.** `verify` fails unless the notes have a `Not read:` section naming every element still NOT READ.
@@ -217,7 +217,7 @@ These are not fixed, and the tool does not hide them.
 4. **Equations stay unverified until viewed.** Even viewed, a model can misread an equation. Cross-check against the surrounding text.
 5. **Detection is heuristic.** It uses captions, a 2% ink threshold (`RR_INK_PCT`), math fonts and short math lines. It can miss an uncaptioned or tiny item. It can flag a page that holds no equation. On two test papers the ink detector found no uncaptioned drawing, so its recall is unproven.
 6. **Scanned PDFs are refused.** Under 200 words extracted means the pages are images. OCR is not built in. Run OCR first.
-7. **Tables cost tokens.** Table pages are read twice, once as prose and once in layout mode. One 39-page paper (arXiv 2607.12161) grew by about 60%. Use `--tables skip` to drop them. They are then listed as NOT READ.
+7. **Tables cost tokens.** Each table is read twice, once as prose and once in layout mode. Cutting each table out of its page cut the extra table text by 54% on 17 real PDFs (42,422 to 19,378 words). Use `--tables skip` to drop them.
 8. **A wrong row passes.** The number check tests that a number is in the source, not that it sits in the right row. Viewing the table page is the only mitigation.
 9. **A first read costs the full tokens of the paper.** The saving comes from `recall` afterwards.
 10. **Web pages are fetched as a plain browser request would.** Pages behind a login or paywall, and pages built by JavaScript, give little or no text. The tool refuses under 40 words for web pages and documents, and under 200 for PDFs. The fetch does not consult `robots.txt`: it reads only the one address you give it.

@@ -1,3 +1,5 @@
+try: from tests.helpers import cli
+except ImportError: from helpers import cli
 import json, os, pathlib, subprocess, sys, tempfile, unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 os.environ["PYTHONPATH"] = str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")
@@ -7,7 +9,7 @@ class P(unittest.TestCase):
     def setUp(self):
         self.d = pathlib.Path(tempfile.mkdtemp())
         self.env = {**os.environ, "RR_CACHE": str(self.d / "cache"), "HOME": str(self.d / "home"), "USERPROFILE": str(self.d / "home"), "PYTHONIOENCODING": "cp1252"}
-    def rr(self, *a): return subprocess.run([*CMD, *a], capture_output=True, text=True, encoding="utf-8", env=self.env)
+    def rr(self, *a): return cli([*a], env=self.env)
 
     def test_install_writes_skill_and_command_under_home_and_nothing_else(self):
         r = self.rr("install"); self.assertEqual(r.returncode, 0, r.stderr)
@@ -25,7 +27,7 @@ class P(unittest.TestCase):
         expect = {"agents": ".agents/skills", "codex": ".agents/skills", "gemini": ".gemini/skills", "cursor": ".cursor/skills"}
         for agent, rel in expect.items():
             home = self.d / agent; env = {**self.env, "HOME": str(home), "USERPROFILE": str(home)}
-            r = subprocess.run([*CMD, "install", "--agent", agent], capture_output=True, text=True, encoding="utf-8", env=env)
+            r = cli(["install", "--agent", agent], env=env)
             self.assertEqual(r.returncode, 0, r.stderr)
             f = home.joinpath(*rel.split("/")) / "readthisplz" / "SKILL.md"
             self.assertTrue(f.read_text(encoding="utf-8").startswith("---\nname: readthisplz"), agent)

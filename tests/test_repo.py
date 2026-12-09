@@ -1,3 +1,5 @@
+try: from tests.helpers import cli
+except ImportError: from helpers import cli
 import json, os, pathlib, shutil, subprocess, sys, tempfile, unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 os.environ["PYTHONPATH"] = str(ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")
@@ -12,7 +14,7 @@ class R(unittest.TestCase):
     def w(self, rel, text, binary=False):
         p = self.repo / rel; p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(text) if binary else p.write_text(text, encoding="utf-8")
-    def rr(self, *a, env=None): return subprocess.run([*CMD, *a], capture_output=True, text=True, encoding="utf-8", env=env or self.env)
+    def rr(self, *a, env=None): return cli([*a], env=env or self.env)
     def build(self, git=False):
         self.w("README.md", "# My Repo\n" + words("readme")); self.w("pyproject.toml", "[project]\nname='x'\n" + words("manifest", 40))
         self.w("src/app.py", "def main():\n    return 1\n" + words("src", 120)); self.w("tests/test_app.py", "def test():\n    pass\n" + words("tst", 60))
