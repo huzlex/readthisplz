@@ -149,3 +149,15 @@ It split on spaces. A page of Chinese has none, so a whole page counted as one w
 
 **Why does `verify` say a number is missing when the digits are in the text?**
 `verify` matches whole numbers. `95` is not found inside `195`, and `1,250` equals `1250`. Full-width digits and percent signs (`３０％`) count as ASCII. If a number sits next to a letter (`5K`, `10x`), it is not treated as a number on either side.
+
+**Are rare kanji and the iteration mark counted?**
+Yes. All 98,000 Han code points are units, including extensions B to H, radicals, `々`, `〆` and `〇`. Before 0.8.0, about 71% of them were missed. A run of rare kanji such as `𠮷𩸽` counted as one word. A test over every Unicode code point now stops that from coming back.
+
+**What does the script line in `extract` tell me?**
+Which script the document is mostly in, and the shares that matter: kanji, hiragana and katakana for Japanese, hanzi and the form for Chinese, hangul for Korean. For Chinese it also says if the text is simplified, traditional or mixed, because quotes must use the same form as the source.
+
+**Why were invisible characters removed from my text?**
+Soft hyphens, zero-width spaces and similar marks split words in a way nobody sees, so a copied quote would fail to match. They are removed when the text is extracted, and the count is printed. Nothing visible is changed.
+
+**What are private-use characters?**
+Code points that an icon font or an unmapped PDF font uses. They carry no meaning in plain text. If many appear, `extract` warns that those symbols cannot be read.

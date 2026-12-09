@@ -16,7 +16,7 @@
 """
 import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, unicodedata, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -43,14 +43,21 @@ between within without using use used et al fig figure table eq equation""".spli
 
 _FOLD = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "\u2212": "-", "\ufb01": "fi", "\ufb02": "fl", "\u00a0": " "})
 
-CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f"        # kana, CJK ideographs, half-width katakana
-_UNIT = re.compile(rf"[{CJK}]|[^\s{CJK}]+")
+HAN = "\u2e80-\u2e99\u2e9b-\u2ef3\u2f00-\u2fd5\u3005-\u3007\u3021-\u3029\u3038-\u303c\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufa6d\ufa70-\ufad9\U00020000-\U0002a6df\U0002a700-\U0002b739\U0002b740-\U0002b81d\U0002b820-\U0002cea1\U0002ceb0-\U0002ebe0\U0002f800-\U0002fa1d\U00030000-\U0003134a\U00031350-\U000323af"          # generated from Python's Unicode data by name (98406 code points); tests re-check it against the data
+HIRAGANA = "\u3041-\u3096\u309d-\u309f\U0001b001\U0001b11f\U0001b132\U0001b150-\U0001b152"          # generated from Python's Unicode data by name (95 code points); tests re-check it against the data
+KATAKANA = "\u30a1-\u30fa\u30fc-\u30ff\u31f0-\u31ff\uff66-\uff9d\U0001aff0-\U0001aff3\U0001aff5-\U0001affb\U0001affd-\U0001affe\U0001b000\U0001b120-\U0001b122\U0001b155\U0001b164-\U0001b167"          # generated from Python's Unicode data by name (188 code points); tests re-check it against the data
+BOPOMOFO = "\u3105-\u312f\u31a0-\u31b3\u31b8-\u31ba\u31bc-\u31bf"          # generated from Python's Unicode data by name (70 code points); tests re-check it against the data
+KANA_MARKS = "\u3099-\u309c\uff9e\uff9f"                                              # voiced and semi-voiced marks: joined by NFC/NFKC
+CJK = HAN + HIRAGANA + KATAKANA + BOPOMOFO                                              # every character that is its own reading unit (no spaces between words)
+CJK_PUNCT = ("\u3001-\u3004\u3008-\u3020\u3030\u3036-\u3037\u303d-\u303f\u30fb\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65\ufe10-\ufe19\ufe30-\ufe6f")   # separators, not units
+INVISIBLE = re.compile("[\u00ad\u200b\u2060\ufeff\x00-\x08\x0b\x0e-\x1f\u200e\u200f\u202a-\u202e\ufe00-\ufe0f\U000e0100-\U000e01ef]")   # soft hyphen, zero-width, byte-order mark, controls, bidi marks
+_UNIT = re.compile(rf"[{CJK}]|[^\s{CJK}{CJK_PUNCT}]+")
 
 def units(t: str) -> list[str]:
     """Reading units. Chinese and Japanese have no spaces between words, so each character is one unit. Korean uses spaces, so its words are units."""
-    return _UNIT.findall(t)
+    return _UNIT.findall(unicodedata.normalize("NFC", t))
 
-def ulen(t: str) -> int: return len(_UNIT.findall(t))
+def ulen(t: str) -> int: return len(_UNIT.findall(unicodedata.normalize("NFC", t)))
 
 def is_cjk(t: str) -> bool:
     letters = [ch for ch in t if ch.isalpha()]
@@ -63,14 +70,35 @@ def join_units(us: list[str]) -> str:
         out.append(u)
     return "".join(out)
 
+SIMPLIFIED = "们这个国学说时来为会发现问题让产业动长门东车书马鸟鱼机关实进无点开间见专务两号码数据术习网络计"
+TRADITIONAL = "們這個國學說時來為會發現問題讓產業動長門東車書馬鳥魚機關實進無點開間見專務兩號碼數據術習網絡計"
+
+def script_stats(t: str) -> dict:
+    t = unicodedata.normalize("NFKC", t); n = lambda cls: len(re.findall(f"[{cls}]", t))
+    return {"han": n(HAN), "hiragana": n(HIRAGANA), "katakana": n(KATAKANA), "hangul": n("\uac00-\ud7af\u1100-\u11ff\u3130-\u318f"), "bopomofo": n(BOPOMOFO), "latin": len(re.findall(r"[^\W\d_]", re.sub(f"[{CJK}\uac00-\ud7af]", "", t)))}
+
 def script_of(t: str) -> str:
     """The dominant non-Latin script, if it is a real share of the letters. Reference lists and URLs are Latin, so the share can be modest."""
-    kana = len(re.findall(r"[\u3040-\u30ff]", t)); han = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]", t)); hang = len(re.findall(r"[\uac00-\ud7af]", t)); lat = len(re.findall(r"[A-Za-z]", t))
-    tot = kana + han + hang + lat
-    if not tot or (kana + han + hang) / tot < 0.15: return ""
-    if hang > han + kana: return "Korean"
-    if kana > 0.1 * (kana + han): return "Japanese"
+    st = script_stats(t); kana = st["hiragana"] + st["katakana"]; tot = sum(st.values())
+    if not tot or (st["han"] + kana + st["hangul"] + st["bopomofo"]) / tot < 0.15: return ""
+    if st["hangul"] > st["han"] + kana: return "Korean"
+    if kana > 0.1 * (kana + st["han"]): return "Japanese"
     return "Chinese"
+
+def script_detail(t: str) -> str:
+    """One line: which script, and the shares that matter (kanji, hiragana, katakana for Japanese; simplified or traditional for Chinese)."""
+    sc = script_of(t)
+    if not sc: return ""
+    st = script_stats(t); tot = sum(st.values()); pct = lambda k: f"{100 * st[k] / tot:.0f}%"
+    if sc == "Japanese": return f"Japanese (kanji {pct('han')}, hiragana {pct('hiragana')}, katakana {pct('katakana')}; each character is one unit)"
+    if sc == "Korean": return f"Korean (hangul {pct('hangul')}; words between spaces are the units)"
+    simp = sum(t.count(ch) for ch in SIMPLIFIED); trad = sum(t.count(ch) for ch in TRADITIONAL)
+    form = "simplified" if simp > 3 * trad else ("traditional" if trad > 3 * simp else ("mixed or unclear" if simp + trad else "form unclear"))
+    return f"Chinese ({form}, hanzi {pct('han')}; each character is one unit). A quote must use the same form as the source: simplified and traditional are not converted"
+
+def strip_invisible(t: str) -> str:
+    """NFC (joins Hangul jamo and base+accent pairs) and drop characters nobody can see: soft hyphens, zero-width spaces, controls, bidi marks."""
+    return INVISIBLE.sub("", unicodedata.normalize("NFC", t))
 
 def ws(s: str) -> str:
     """Collapse whitespace only. Document text keeps its curly quotes and dashes: that is what the author wrote."""
@@ -245,8 +273,12 @@ def cmd_extract(a):
         m = re.search(r"Pages:\s+(\d+)", info)
         if m and ulen(text) / int(m.group(1)) < 150:
             warn.append(f"only {ulen(text)/int(m.group(1)):.0f} words/page over {m.group(1)} pages: text may be missing (images, scans, tables). Check before trusting coverage.")
-    sc = script_of(text)
-    if sc: print(f"script: {sc}" + (" (each character counts as one unit; chunks, quotes and limits use characters)" if sc in ("Chinese", "Japanese") else ""))
+    n_inv = len(INVISIBLE.findall(text)); text = strip_invisible(text)
+    sc = script_detail(text)
+    if sc: print(f"script: {sc}")
+    if n_inv: print(f"note: removed {n_inv} invisible characters (soft hyphens, zero-width spaces, controls)")
+    pua = len(re.findall("[\ue000-\uf8ff\U000f0000-\U0010ffff]", text))
+    if pua > max(5, 0.002 * len(text)): warn.append(f"{pua} private-use characters: an icon font or glyphs the PDF could not map to text. Those symbols are not readable here.")
     if text.count("\ufffd") > max(5, 0.005 * len(text)): warn.append("many unmapped characters (U+FFFD). For Chinese, Japanese or Korean PDFs install poppler-data (Linux: apt install poppler-data), then extract again.")
     for w in warn: print("WARN", w)
     chunks = chunk(text); prose = len(chunks); els = []; tchunks = []; fchunks = []; qchunks = []
@@ -1144,7 +1176,8 @@ def tail_third(t: str) -> str:
 
 def squash(s: str) -> str:
     """Letters and digits only, lower case. PDF text joins or splits hyphenated words ('ecosystem-level' / 'ecosystemlevel'), so compare without them."""
-    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", norm(s)).lower())
+    t = unicodedata.normalize("NFKC", norm(s)).lower()
+    return "".join(ch for ch in t if (ch.isalnum() or unicodedata.category(ch).startswith("M")) and not (0xfe00 <= ord(ch) <= 0xfe0f or 0xe0100 <= ord(ch) <= 0xe01ef))
 
 def clean_phrase(us: list[str], n: int = 8) -> str:
     """The first run of plain prose in the tail (letters only, no symbols or template junk), so a quote is easy to copy and easy to match."""

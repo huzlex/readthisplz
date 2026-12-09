@@ -100,26 +100,37 @@ If several files match, it lists them and asks. It never guesses.
 
 A URL is downloaded once into the cache folder (`_web`). Requests to `arxiv.org` are spaced 15 seconds apart, as its `robots.txt` asks, even across separate runs. `rtplz check <url>` downloads it again, so a changed page shows up as new content. Only `http` and `https` are fetched, up to 60 MB. Old `.doc`, `.ppt` and `.xls` files are not supported: save them as DOCX, PPTX, XLSX or PDF first. The row limit protects your token bill and the coverage claim. A partial read of a data set would pretend to be a full one. To change it on purpose, set `RR_MAX_ROWS`.
 
-## Languages
+## Languages and special characters
 
-Chinese, Japanese and Korean work, as do Russian, Greek, accented Latin scripts and anything else in Unicode. Chinese and Japanese have no spaces between words, so a "word" count would call a whole page one word. Plain word counting does not work there. This tool counts **reading units**: one Chinese or Japanese character is one unit, and every other run of text between spaces (Korean words, Russian words) is one unit.
+Chinese, Japanese and Korean work, as do Russian, Greek, accented Latin text and anything else in Unicode. Chinese and Japanese have no spaces between words, so a plain word count would call a whole page one word. This tool counts **reading units**: one kanji, hanzi, hiragana, katakana or bopomofo character is one unit, and every other run of text between spaces (a Korean or Russian word) is one unit. Punctuation (、。「」・，！) is not a unit.
 
-| What | How it handles CJK and other scripts |
+| Character class | How it is handled |
 | --- | --- |
-| Chunk size | About 900 units, so about 900 characters of Chinese or Japanese, about 900 words of Korean or English |
-| Proof-of-reading quote | At least 12 characters for Chinese and Japanese, 6 words otherwise. It must come from the last third. `next` prints the starting characters and a clean phrase to copy. |
-| Quote matching | Compares letters and digits only, after Unicode normalisation. Spacing, punctuation, full-width versus ASCII digits and letters (`３０％` and `30%`), italic maths letters (`𝜏` and `τ`) and hyphenation do not cause refusals. A quote with no letters or digits is refused. |
-| Numbers in notes | Whole numbers only (`95` does not match inside `195`). A number written next to Chinese characters is checked. Full-width digits match ASCII ones. |
-| Detection | `extract` prints `script: Chinese`, `Japanese` or `Korean`. |
-| Keywords (vault) | Two-character terms for Chinese and Japanese, words for Korean and Russian. English stop words are removed. |
-| Floors | 40 units for web pages and documents, 200 for PDFs. |
+| **Kanji and hanzi** | All 98,000 Han code points: the common block, extensions B to H (rare kanji such as `𠮷` and `𩸽`), compatibility ideographs, radicals, the iteration mark `々`, `〆`, `〇`. Each is one unit. |
+| **Hiragana and katakana** | Including small kana, the prolonged sound mark `ー`, iteration marks `ゝ ヽ`, phonetic extensions, half-width katakana `ｱｲｳ`, and the Minnan tone letters. A kana plus a separate voicing mark (`か` and `゛`) is joined to `が`. |
+| **Bopomofo** | Counted as units. |
+| **Hangul** | Words between spaces are units. Decomposed jamo are composed into syllables. |
+| **Accents, Cyrillic, Greek, any letter** | Matched as letters. Decomposed and composed forms (`é`) match. |
+| **Full-width and half-width forms** | `３０％` equals `30%`, `ＡＢＣ` equals `abc`, `ｱｲｳ` equals `アイウ`. |
+| **Maths italics** | `𝜏` matches `τ`, `𝑟` matches `r`. |
+| **Invisible characters** | Soft hyphens, zero-width spaces, byte-order marks, control and bidi marks and kanji variation selectors are removed, and `extract` reports how many. |
+| **Private-use glyphs** | An icon font or glyphs the PDF could not map. `extract` warns. They cannot be read. |
+
+`extract` prints what it found, for example `script: Japanese (kanji 25%, hiragana 18%, katakana 10%)` or `script: Chinese (simplified, ...)`. The shares are of all letters, so a paper with long English reference lists shows lower numbers.
+
+**How it is proved.** `tests/test_unicode.py` walks **every one of the 1.1 million Unicode code points**. It checks that every kanji, kana, bopomofo and radical code point is a unit, that the punctuation class swallows no letter or digit, that no letter or number of any script can produce an empty quote (an empty quote matches everything), and that characters never merge into one unit. The character ranges are generated from Python's own Unicode data by `tools/gen_unicode_ranges.py`. After you upgrade Python, run it again, then run the tests.
 
 **Limits for these languages**
-- PDFs with Chinese, Japanese or Korean text need the poppler font data. If characters come out missing or as `?`, install `poppler-data` (Linux: `apt install poppler-data`) and extract again. `extract` warns when many characters are unmapped.
-- Tested on real Wikipedia PDF exports in Chinese, Japanese and Korean, and on generated Chinese, Japanese, Korean and Russian text, Word and web files. Not tested on scanned CJK documents (there is no OCR), vertical Japanese text, right-to-left scripts (Arabic, Hebrew), or Thai and other scripts with no word spaces.
-- Chinese numerals (三百, 五十) are not treated as numbers by `verify`. Only digits are.
-- Keywords for Chinese and Japanese are crude two-character terms. Pass `--keywords` with terms you choose.
-- Special glyphs in maths fonts can map to the wrong character in the PDF itself (a sum sign came out as `Í` in one test). The equation chunk says so.
+- **Simplified and traditional Chinese are not converted.** A quote must use the same form as the source. `extract` says which form it sees (`simplified`, `traditional` or `mixed or unclear`). Some documents really do mix them.
+- **No word segmentation.** Counting is by character. A dictionary would be needed to split Chinese or Japanese into words.
+- **Furigana and ruby text** can appear twice in extracted text (the kanji and its reading). That cannot be undone here.
+- **Vertical Japanese text, right-to-left scripts (Arabic, Hebrew), and Thai or other scripts with no word spaces** are untested. Letters are matched correctly, but chunks may be badly ordered.
+- **Scanned documents** need OCR first. There is none built in.
+- PDFs with Chinese, Japanese or Korean text may need the poppler font data. If characters come out missing, install `poppler-data` (Linux: `apt install poppler-data`). `doctor` reports whether it is present.
+- Chinese numerals (三百, 五十) are not numbers to `verify`. Digits are.
+- Chinese and Japanese keywords are crude two-character terms. Pass `--keywords` with terms you choose.
+- Special glyphs in maths fonts can map to the wrong character inside the PDF (a sum sign came out as `Í` once). The equation chunk says so.
+- Tested on real Wikipedia PDF exports in Chinese, Japanese and Korean, plus generated Chinese, Japanese, Korean and Russian text, Word and web files.
 
 ## What happens on a read
 
