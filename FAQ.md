@@ -191,3 +191,13 @@ Everything left out is named under `Not read:` in the notes, and `verify` fails 
 | Captions the detector missed | Detection uses caption text and heuristics. Raster-only and tiny items can be missed. | The tool prints `WARN possible captions not matched` |
 
 What a passing `verify` proves: every chunk was quoted from its last third, every quote exists, every number is in the cited chunk, and every unread item is named. It proves the process ran. It does not prove the notes are good.
+
+## What does a gist have to contain?
+
+A gist must be about its own chunk. The tool counts content terms (words of 4+ letters that are not stop words, numbers, and Chinese or Japanese character pairs). The gist needs 3 terms that are also in the chunk (4 in Chinese or Japanese). At least 2 of them (3 in Chinese or Japanese) must come from the first two thirds of the chunk and not from the quote. A generic gist ("this chunk is about widgets") or a gist copied from the quote is refused. The refusal lists example terms from the body.
+
+This blocks the cheapest fake: copy the last words, write a vague gist. It does not block a program that copies terms from the chunk. Nothing can prove understanding. It makes skimming fail.
+
+## How do I check the agent really looked at the file?
+
+Ask for the basics. `rtplz facts <hash>` prints the page count, author, title, date and word count. The tool takes them from the file, not from the agent. If the notes state a different page count, `verify` fails. If the author is not in the file, the tool says so and shows the lines under the title as unverified. It never guesses.

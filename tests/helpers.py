@@ -4,6 +4,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from readthisplz import core
 
+os.environ.setdefault("RR_GIST_CHECK", "off")      # most tests mark chunks with a canned gist. test_gist.py turns the check on.
 Result = types.SimpleNamespace
 
 def run(*args, cache=None, stdin=""):

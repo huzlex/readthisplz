@@ -16,7 +16,7 @@
 """
 import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, unicodedata, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.10.0"
+__version__ = "0.11.0"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -321,7 +321,7 @@ def cmd_extract(a):
     allc = chunks + tchunks + fchunks + qchunks
     for cid, c in zip(ids, allc): wtext(out / "chunks" / f"{cid}.txt", c)
     wtext(out / "meta.json", json.dumps({"source": str(src.resolve()), "sha256": sha_of(src), "title": title_of(src, text),
-        "title_key": title_key(title_of(src, text)), "url": url_of(src), "hints": hints(src, text)}, indent=1))
+        "title_key": title_key(title_of(src, text)), "url": url_of(src), "hints": hints(src, text), "facts": source_facts(src, text)}, indent=1))
     print("work dir:", out)
     d = {"source": src.name, "sha256": sha_of(src), "words": sum(ulen(c) for c in allc), "script": script_of(text),
          "chunks": [{"id": i, "words": ulen(c), "quote": "", "gist": ""} for i, c in zip(ids, allc)], "elements": els}
@@ -1262,6 +1262,31 @@ def tail_hint(t: str) -> str:
     u = units(norm(t)); k = len(u) * 2 // 3; clean = clean_phrase(u[k:]); unit = "characters" if is_cjk(t) else "words"; head = join_units(u[k:k + (12 if is_cjk(t) else 8)])
     return f"the last third is {unit} {k + 1}-{len(u)} of {len(u)}; it starts at: \"{head}\"" + (f". A clean phrase you can quote: \"{clean}\"" if clean and clean != head else "")
 
+CJK_RUN = re.compile(rf"[{CJK}]+")
+
+def gist_terms(t: str) -> set:
+    """The content terms of a text: words of 4+ letters (not stop words), numbers, and Chinese or Japanese character pairs."""
+    t = unicodedata.normalize("NFKC", t).lower(); out = set()
+    for w in re.findall(r"[^\W_]+(?:[.,]\d+)*", t):
+        if re.search(rf"[{CJK}]", w) or w in STOP: continue
+        if len(w) >= 4 or (w.replace(".", "").replace(",", "").isdigit() and len(w) >= 2): out.add(w)
+    for run in CJK_RUN.findall(t): out |= {run[i:i + 2] for i in range(len(run) - 1)}
+    return out
+
+def gist_error(txt: str, quote: str, gist: str):
+    """A gist must be about THIS chunk, in its own words and with its own terms. A generic gist, or one built from the quote alone, is refused.
+    Needs 3 shared terms (4 for Chinese or Japanese), and 2 (3) of them from the first two thirds of the chunk and not from the quote."""
+    if os.environ.get("RR_GIST_CHECK", "on") == "off": return None
+    u = units(norm(txt)); head = gist_terms(join_units(u[: max(len(u) * 2 // 3, 1)])) - gist_terms(quote); g = gist_terms(gist); cj = is_cjk(gist) or is_cjk(txt)
+    shared = g & gist_terms(txt); body = g & head; need, need_body = (4, 3) if cj else (3, 2)
+    if len(shared) >= need and len(body) >= need_body: return None
+    seen = []                                                      # hint: real words and numbers from the body, spread over it, in reading order
+    for w in re.findall(r"[^\W_]+(?:[.,]\d+)*", unicodedata.normalize("NFKC", join_units(u[: max(len(u) * 2 // 3, 1)])).lower()):
+        if w in head and w not in seen and (w.isalpha() or w.replace(".", "").replace(",", "").isdigit() or re.search(rf"[{CJK}]", w)): seen.append(w)
+    ex = [seen[i * len(seen) // 6] for i in range(6)] if len(seen) >= 6 else seen
+    return (f"gist is not about this chunk: it shares {len(shared)} term(s) with it ({len(body)} from the body, not the quote); needs {need} and {need_body}. "
+            f"Rewrite the gist with the chunk's own terms, for example: {', '.join(ex)}")
+
 def mark_one(outdir, d, cid, quote, gist, apply=True):
     """Return an error string, or None after recording. Caller saves."""
     e = next((c for c in d["chunks"] if c["id"] == cid), None)
@@ -1276,6 +1301,8 @@ def mark_one(outdir, d, cid, quote, gist, apply=True):
     if squash(q) not in squash(tail_third(txt)):                           # case, hyphens and spacing may differ: the letters must match
         return f"quote is not from the LAST THIRD of this chunk ({tail_hint(txt)}). Copy 6+ words from there."
     if ulen(gist) < (10 if is_cjk(gist) else 5): return "gist too short (5 words, or 10 characters in Chinese or Japanese)"
+    err = gist_error(txt, q, gist)
+    if err: return err
     if apply: e["quote"], e["gist"] = q, norm(gist)
     return None
 
@@ -1305,12 +1332,102 @@ def cmd_next(a):
         t = chunk_text(a.outdir, e["id"]); print(f"--- {e['id']} ({e['words']} words) ---"); print(t); print(f"--- END {e['id']}: quote 6+ words from the last third. {tail_hint(t)} ---")
     print("Now mark each shown chunk: rtplz mark-batch <hash> - with a JSON list of {id, quote, gist}.")
 
+# ---------------------------------------------------------------- facts the TOOL takes from the file (the agent cannot make these up)
+AUTHOR_LABEL = re.compile(r"(?im)^[ \t]*(?:authors?|written by|作者|著者|저자)[ \t]*[:：][ \t]*(\S.{2,160})$")
+AUTHOR_BY = re.compile(r"(?m)^[ \t]*By[ \t]+([A-Z][\w.\-' ]+(?:,[ \t]*[A-Z][\w.\-' ]+)*(?:[ \t]+and[ \t]+[A-Z][\w.\-' ]+)?)[ \t]*$")
+
+def office_facts(p: pathlib.Path) -> dict:
+    import zipfile
+    out = {}
+    try: z = zipfile.ZipFile(p)
+    except (zipfile.BadZipFile, OSError): return out
+    with z:
+        names = z.namelist(); sl = [n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
+        if sl: out["pages"] = len(sl); out["page_word"] = "slides"; out["pages_src"] = "slide files in the archive"
+        for n in names:
+            if not n.endswith(("core.xml", "app.xml", "meta.xml", ".opf")): continue
+            try: root = _xml(_zread(z, n))
+            except SystemExit: continue
+            for e in root.iter():
+                k = _local(e.tag); t = (e.text or "").strip()
+                if k in ("creator", "initial-creator", "author") and t and "author" not in out: out["author"] = t; out["author_src"] = "document metadata"
+                if k == "Pages" and t.isdigit() and int(t) > 0 and "pages" not in out: out["pages"] = int(t); out["pages_src"] = "document metadata (written by the editor that saved it)"
+                if k == "document-statistic":
+                    v = next((v for kk, v in e.attrib.items() if kk.endswith("page-count")), "")
+                    if v.isdigit() and int(v) > 0 and "pages" not in out: out["pages"] = int(v); out["pages_src"] = "document metadata"
+                if k in ("created", "date", "creation-date") and t and "created" not in out: out["created"] = t
+    return out
+
+def pdf_fields(info: str) -> dict:
+    """Pages, Author and CreationDate from `pdfinfo` output. An empty 'Author:' line stays empty: it must not swallow the next line."""
+    f = {}; field = lambda k: next((norm(m.group(1)) for m in [re.search(rf"(?m)^{k}:[ \t]*(\S[^\n]*)$", info)] if m), "")
+    m = re.search(r"(?m)^Pages:[ \t]*(\d+)", info)
+    if m: f["pages"] = int(m.group(1)); f["pages_src"] = "pdfinfo"
+    if field("Author"): f["author"] = field("Author"); f["author_src"] = "PDF metadata"
+    if field("CreationDate"): f["created"] = field("CreationDate")
+    return f
+
+def source_facts(src: pathlib.Path, text: str) -> dict:
+    """Title, pages, author, date, words: read from the file's own metadata or its first lines. Where a fact is not stated, say so. Never guess."""
+    sx = src.suffix.lower(); f = {"title": title_of(src, text), "words": ulen(text), "kind": "folder" if src.is_dir() else (sx[1:] or "text")}
+    if sx == ".pdf":
+        f.update(pdf_fields(run(["pdfinfo", str(src)]).stdout))
+    elif sx in OFFICE: f.update(office_facts(src))
+    elif sx in (".html", ".htm"):
+        raw = rtext(src)
+        m = re.search(r'(?is)<meta[^>]+name=["\'](?:author|citation_author|dc\.creator)["\'][^>]+content=["\']([^"\']+)', raw) or re.search(r'(?is)<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\'](?:author|citation_author)["\']', raw)
+        if m: f["author"] = norm(m.group(1)); f["author_src"] = "page meta tag"
+    head = text[:3500]
+    if "author" not in f:
+        m = AUTHOR_LABEL.search(head) or AUTHOR_BY.search(head)
+        if m: f["author"] = norm(m.group(1)); f["author_src"] = "a labelled line near the top of the text"
+    if "author" not in f and not src.is_dir() and sx in (".pdf", ".txt", ".md", ".html", ".htm", ".rtf", ".docx", ".odt"):
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]; t0 = f["title"][:25].lower()
+        i = next((i for i, ln in enumerate(lines[:40]) if t0 and t0 in ln.lower()), None)
+        if i is not None and lines[i + 1:i + 3]: f["author_lines"] = [ln[:120] for ln in lines[i + 1:i + 3]]
+    if f["kind"] not in ("pdf", "docx", "pptx", "odt", "epub", "rtf", "html", "htm") and "pages" not in f: f["pages_src"] = "none: this kind of source has no fixed pages"
+    return f
+
+def facts_line(f: dict) -> str:
+    pw = f.get("page_word", "pages").capitalize()
+    bits = [f"Title: {f['title']}", f"{pw}: {f['pages']}" if "pages" in f else f"{pw}: not available ({f.get('pages_src', 'not stated in the file')})",
+            f"Author: {f['author']}" if "author" in f else "Author: not stated in the file metadata or as a labelled line", f"Words: {f['words']:,}"]
+    if f.get("created"): bits.append(f"Created: {f['created']}")
+    return " | ".join(bits)
+
+def facts_text(outdir, d, m: dict) -> str:
+    f = m.get("facts") or {}; done, n = coverage(d)
+    if not f: return "FACTS: not recorded for this cache entry. Run extract --force.\n"
+    out = ["FACTS (taken from the file by the tool, not written by the agent)", "  " + facts_line(f)]
+    if "pages" in f: out.append(f"  {f.get('page_word', 'pages')} counted by: {f['pages_src']}")
+    if "author" in f: out.append(f"  author found in: {f['author_src']}")
+    elif f.get("author_lines"): out.append("  author UNVERIFIED. The lines under the title are: " + " / ".join(f["author_lines"]) + ". Say 'author not in metadata' and quote these lines. Do not guess.")
+    out.append(f"  version evidence: {describe(m)}")
+    out.append(f"  read: {done}/{n} chunks, each proved by a quote. {len([e for e in d.get('elements', []) if element_status(outdir, d, e).startswith('NOT READ')])} items NOT READ (see Limits)")
+    return "\n".join(out) + "\n"
+
+def cmd_facts(a):
+    out = target_dir(a.target); d = load(out); m = json.loads(rtext(pathlib.Path(out) / "meta.json"))
+    if a.line: print(facts_line(m.get("facts") or {"title": m["title"], "words": d["words"]})); return
+    print(facts_text(out, d, m), end="")
+    done, n = coverage(d)
+    if done == n:
+        print("\nOVERVIEW (one proved line per chunk):"); [print(f"  {c['id']}: {c['gist']}") for c in d["chunks"]]
+    else: print(f"\nOVERVIEW: not available. Only {done}/{n} chunks are read. Finish with: rtplz read {a.target}")
+
+def target_dir(arg: str) -> str:
+    """A work dir, a hash prefix, or a file name that is already in the cache."""
+    hits = [d for d in CACHE.glob(arg + "*") if (d / "ledger.json").exists()] if CACHE.is_dir() and re.fullmatch(r"[0-9a-f]{6,64}", arg) else []
+    out = str(hits[0]) if len(hits) == 1 else (arg if (pathlib.Path(arg) / "ledger.json").exists() else str(CACHE / sha_of(find_file(arg, allow_dir=True))[:16]))
+    if not (pathlib.Path(out) / "ledger.json").exists(): sys.exit("REFUSE: not read yet. Run: rtplz read " + arg)
+    return out
+
 BATCH_CHARS = 24000       # one `read` call shows chunks until this many characters. One tool call per batch, not per chunk.
 
 def digest_text(outdir, d) -> str:
     m = json.loads(rtext(pathlib.Path(outdir) / "meta.json")); n_done, n = coverage(d)
     rows = [f"{c['id']}: {c['gist']}" for c in d["chunks"] if c["quote"]]
-    head = f"# {m['title']}\nhash {pathlib.Path(outdir).name} | {describe(m)} | read {n_done}/{n} chunks, every one proved by a quote\n"
+    head = f"# {m['title']}\nhash {pathlib.Path(outdir).name} | {describe(m)} | read {n_done}/{n} chunks, every one proved by a quote\n" + (facts_line(m["facts"]) + "\n" if m.get("facts") else "")
     return head + "\n".join(rows) + "\n\n" + (limits_text(outdir, d) or "No tables, figures or equations were inventoried.\n")
 
 def write_digest(outdir, d):
@@ -1318,9 +1435,7 @@ def write_digest(outdir, d):
     return False
 
 def cmd_digest(a):
-    hits = [d for d in CACHE.glob(a.target + "*") if (d / "ledger.json").exists()] if CACHE.is_dir() and re.fullmatch(r"[0-9a-f]{6,64}", a.target) else []
-    out = str(hits[0]) if len(hits) == 1 else str(CACHE / sha_of(find_file(a.target, allow_dir=True))[:16])
-    if not (pathlib.Path(out) / "ledger.json").exists(): sys.exit("REFUSE: not read yet. Run: rtplz read " + a.target)
+    out = target_dir(a.target)
     d = load(out)
     if not write_digest(out, d): sys.exit(f"REFUSE: read {coverage(d)[0]}/{len(d['chunks'])} chunks. Finish with: rtplz read {a.target}")
     print(rtext(pathlib.Path(out) / "digest.md"), end="")
@@ -1358,8 +1473,13 @@ def cmd_verify(a):
     text_ids = [c["id"] for c in d["chunks"] if c["id"].startswith("c")]; texts = {i: chunk_text(a.outdir, i) for i in ids}
     clean = lambda t: unicodedata.normalize("NFKC", norm(t)).replace(",", "")
     chunk_nums = {i: numbers_in(texts[i]) for i in ids}; src_nums = set().union(*chunk_nums.values()) if chunk_nums else set(); cited = set()
+    meta = json.loads(rtext(pathlib.Path(a.outdir) / "meta.json")); fx = meta.get("facts") or {}
     for n in a.notes:
         t = rtext(n)
+        mp = re.search(r"(?im)^[ \t>*_-]*(?:pages?|slides?)[ \t*_]*[:=][ \t*_]*(\d+)", t)
+        if mp and "pages" in fx and int(mp.group(1)) != fx["pages"]: bad.append(f"{n}: notes say {mp.group(1)} pages, the file has {fx['pages']} ({fx['pages_src']})")
+        elif mp: a.allow.append(mp.group(1))
+        if "pages" in fx and not mp: warn.append(f"{n}: notes give no 'Pages: N' line. Run: rtplz facts {pathlib.Path(a.outdir).name} --line")
         for q, cid in CITE.findall(t):
             if cid not in ids or squash(q) not in squash(texts.get(cid, "")): bad.append(f"{n}: quote not found in {cid}: {q[:50]}")
         for r in REF.findall(t):
@@ -1508,6 +1628,7 @@ def main():
     x = s.add_parser("install", help="install the skill (default: Claude Code, with the /rtplz command)"); x.add_argument("--agent", choices=["claude", *AGENT_DIRS], default="claude"); x.add_argument("--to", help="only write SKILL.md into <dir>/readthisplz/"); x.set_defaults(f=cmd_install)
     x = s.add_parser("extract"); x.add_argument("file"); x.add_argument("outdir", nargs="?"); x.add_argument("--force", action="store_true"); x.add_argument("--layout", action="store_true", help="whole document in layout mode"); x.add_argument("--tables", choices=["read", "skip"], default="read"); x.add_argument("--refs", choices=["skip", "read"], default="skip", help="skip the trailing reference list (named as not read)"); x.add_argument("--figure-text", choices=["on", "off"], default="on", help="read the text printed inside figures"); x.add_argument("--equation-text", choices=["on", "off"], default="on", help="read equations as layout text"); x.add_argument("--visual", action="store_true", help="render figure/equation pages to PNG with a view code"); x.set_defaults(f=cmd_extract)
     x = s.add_parser("read", help="read a source: extract, then one batch per call; when done, print the digest"); x.add_argument("source"); x.set_defaults(f=cmd_read)
+    x = s.add_parser("facts", help="pages, author, title, date and an overview, taken from the file and the proved gists"); x.add_argument("target", help="file name or hash"); x.add_argument("--line", action="store_true", help="one line, to paste at the top of notes"); x.set_defaults(f=cmd_facts)
     x = s.add_parser("digest", help="print the saved digest of a fully read source"); x.add_argument("target", help="file name or hash"); x.set_defaults(f=cmd_digest)
     x = s.add_parser("limits"); x.add_argument("outdir", metavar="hash"); x.set_defaults(f=cmd_limits)
     x = s.add_parser("render"); x.add_argument("outdir", metavar="hash"); x.set_defaults(f=cmd_render)
@@ -1523,7 +1644,7 @@ def main():
     x = s.add_parser("verify"); x.add_argument("outdir", metavar="hash"); x.add_argument("notes", nargs="*"); x.add_argument("--allow", action="append", default=[]); x.add_argument("--strict", action="store_true", help="fail (not warn) when the notes skip a third of the document"); x.set_defaults(f=cmd_verify)
     x = s.add_parser("vault"); x.add_argument("outdir", metavar="hash"); x.add_argument("vaultdir"); x.add_argument("--keywords"); x.set_defaults(f=cmd_vault)
     a = p.parse_args()
-    if a.cmd not in ("extract", "check", "scan", "list", "recall", "doctor", "install", "help", "read", "digest"): a.outdir = resolve(a.outdir)
+    if a.cmd not in ("extract", "check", "scan", "list", "recall", "doctor", "install", "help", "read", "digest", "facts"): a.outdir = resolve(a.outdir)
     a.f(a)
 
 if __name__ == "__main__": main()
