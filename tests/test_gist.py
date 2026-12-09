@@ -140,6 +140,33 @@ class Facts(Case):
         n = self.d / "n.md"; n.write_text("Pages: 17\n\nNotes (c001).\n\nNot read: " + "; ".join(lim) + "\n", encoding="utf-8")
         r = cli(["verify", h, str(n)], env=self.env); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_the_facts_line_pasted_into_the_notes_passes_verify_with_no_warning(self):
+        try: from tests.test_formats import make_docx
+        except ImportError: from test_formats import make_docx
+        b = self.d / "w.docx"; make_docx(b)
+        with zipfile.ZipFile(b, "a") as z: z.writestr("docProps/app.xml", '<Properties xmlns="x"><Pages>17</Pages></Properties>')
+        h = self.extract(str(b)); self.mark_all_with(h)
+        line = cli(["facts", h, "--line"], env=self.env).stdout.strip(); self.assertIn("Pages: 17", line)
+        lim = [e["label"] for e in json.loads((pathlib.Path(h) / "ledger.json").read_text())["elements"]]
+        n = self.d / "n.md"; n.write_text(line + "\n\nNotes (c001).\n\nNot read: " + "; ".join(lim) + "\n", encoding="utf-8")
+        r = cli(["verify", h, str(n)], env=self.env); self.assertEqual(r.returncode, 0, r.stdout + r.stderr); self.assertNotIn("WARN", r.stdout)
+
+    def test_a_facts_line_with_a_thousands_separator_passes_verify(self):
+        h = self.extract(self.doc("big.txt", "Big Report Title\n\n" + " ".join(f"w{i}" for i in range(1300)) + " the end of this report is here now\n")); self.mark_all_with(h)
+        line = cli(["facts", h, "--line"], env=self.env).stdout.strip(); self.assertRegex(line, r"Words: 1,\d{3}")
+        n = self.d / "n.md"; n.write_text(line + "\n\nNotes (c001).\n", encoding="utf-8")
+        r = cli(["verify", h, str(n)], env=self.env); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_number_pretending_to_be_the_facts_line_is_still_checked(self):
+        try: from tests.test_formats import make_docx
+        except ImportError: from test_formats import make_docx
+        b = self.d / "w.docx"; make_docx(b)
+        h = self.extract(str(b)); self.mark_all_with(h)
+        line = cli(["facts", h, "--line"], env=self.env).stdout.strip().replace("Words:", "Words: 99999 and")
+        lim = [e["label"] for e in json.loads((pathlib.Path(h) / "ledger.json").read_text())["elements"]]
+        n = self.d / "n.md"; n.write_text(line + "\n\nNot read: " + "; ".join(lim) + "\n", encoding="utf-8")
+        self.assertEqual(cli(["verify", h, str(n)], env=self.env).returncode, 1)
+
     def test_overview_is_withheld_until_every_chunk_is_read_then_lists_the_gists(self):
         f = self.doc("n.txt", TEXT); h = self.extract(f); r = cli(["facts", h], env=self.env)
         self.assertIn("OVERVIEW: not available", r.stdout)

@@ -16,7 +16,7 @@
 """
 import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, unicodedata, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.11.0"
+__version__ = "0.11.1"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -1476,7 +1476,7 @@ def cmd_verify(a):
     meta = json.loads(rtext(pathlib.Path(a.outdir) / "meta.json")); fx = meta.get("facts") or {}
     for n in a.notes:
         t = rtext(n)
-        mp = re.search(r"(?im)^[ \t>*_-]*(?:pages?|slides?)[ \t*_]*[:=][ \t*_]*(\d+)", t)
+        mp = re.search(r"(?im)(?<![A-Za-z])(?:pages?|slides?)[ \t*_]*[:=][ \t*_]*(\d+)", t)
         if mp and "pages" in fx and int(mp.group(1)) != fx["pages"]: bad.append(f"{n}: notes say {mp.group(1)} pages, the file has {fx['pages']} ({fx['pages_src']})")
         elif mp: a.allow.append(mp.group(1))
         if "pages" in fx and not mp: warn.append(f"{n}: notes give no 'Pages: N' line. Run: rtplz facts {pathlib.Path(a.outdir).name} --line")
@@ -1492,6 +1492,7 @@ def cmd_verify(a):
                 if e["label"] not in sect and e["id"] not in sect: bad.append(f"{n}: notes must list unread {e['label']} ({e['id']}, p{e['page']}) after a line 'Not read:'")
         body_lines = re.split(r"(?i)\bnot read:", t)[0].splitlines()               # the 'Not read:' list is bookkeeping, not a claim
         for ln_no, ln in enumerate(body_lines, 1):
+            if fx and ln.strip() == facts_line(fx): continue                     # the tool's own facts line: its numbers come from the file
             refs = [r for r in REF.findall(ln) + [c for _, c in CITE.findall(ln)] if r in ids]
             plain = re.sub(r"\([ctfq]\d{3}\)|\[\[[^\]]*\]\]|\b[ctfq]\d{3}\b", " ", ln)
             for key in sorted(numbers_in(plain)):
