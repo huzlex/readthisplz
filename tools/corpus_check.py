@@ -19,12 +19,16 @@ def one(path, cache):
     m = re.search(r"work dir: \S*/([0-9a-f]{16})", out); row["read_s"] = round(time.time() - t0, 1)
     if not m: row["error"] = "no work dir: " + out[:80].replace("\n", " "); return row
     h = m.group(1)
-    for _ in range(40):
+    tried = set()
+    for _ in range(60):
         chunks = re.findall(r"--- ([a-z]\d{3}) \(\d+ words\) ---\n(.*?)\n--- END", out, re.S)
         if not chunks: break
         for _, t in chunks:
             for x in set(re.findall(r"[a-z]{4,}", t.lower())): DF[x] = DF.get(x, 0) + 1
         items = []
+        chunks = [(cid, t) for cid, t in chunks if cid not in tried]                      # a chunk gets one try here: every refusal counts toward the lock of 10
+        if not chunks: break
+        tried |= {cid for cid, _ in chunks}
         for cid, t in chunks:
             w = t.split(); n = len(w); quote = " ".join(w[-12:-4]) if n >= 20 else " ".join(w[-8:])
             if len(re.sub(r"\W", "", quote)) < 16: quote = " ".join(w[-16:])
@@ -33,7 +37,7 @@ def one(path, cache):
             words = [x for x in dict.fromkeys(re.findall(r"[A-Za-z]{4,}", body)) if x.lower() not in STOP and x.lower() not in qs]
             rare = sorted(words, key=lambda x: DF.get(x.lower(), 0))[:9]
             if len(rare) < 4: rare += list(dict.fromkeys(re.findall(r"\d+(?:\.\d+)?", body)))[:8]                  # a chart of numbers: the gist cites its numbers                  # terms found in few chunks pass the common-term filter
-            items.append({"id": cid, "quote": quote, "gist": f"{cid} covers " + " ".join(rare)})
+            items.append({"id": cid, "quote": quote, "gist": f"{cid} is a chunk that covers " + " ".join(rare)})
         r = rt(env, "mark-batch", h, "-", inp=json.dumps(items))
         row["refused"] = row.get("refused", 0) + (1 if "REFUSE" in r.stderr else 0); out = rt(env, "read", str(path)).stdout
     for attempt in range(1, 6):                                                           # chunks the first gist did not satisfy: try other terms, like an agent that rewrites a refused gist
@@ -42,14 +46,18 @@ def one(path, cache):
         ids = [x.strip() for x in miss.group(1).split(",") if x.strip()]; items = []
         for cid in ids:
             t = (pathlib.Path(cache) / h / "chunks" / f"{cid}.txt").read_text(); t = re.sub(r"(?m)^\[(?:FIGURE TEXT|EQUATION TEXT|TABLE)[^\]]*\]\s*$", "", t)
-            w = t.split(); quote = " ".join(w[-12:-4]) if len(w) >= 20 else " ".join(w[-8:])
-            if len(re.sub(r"\W", "", quote)) < 16: quote = " ".join(w[-16:])
+            w = t.split(); k = 3 * attempt                                                    # a table caption can repeat words of another chunk: move the quote window on each retry
+            quote = " ".join(w[-12 - k:-4 - k]) if len(w) >= 20 + k else " ".join(w[-8 - k:] if len(w) > 8 + k else w[-8:])
+            if len(re.sub(r"\W", "", quote)) < 16: quote = " ".join(w[-16 - k:-k or None])
             body = t[: max(len(t) * 2 // 3, 1)]; qs = set(re.findall(r"[a-z]{4,}", quote.lower()))
             words = [x for x in dict.fromkeys(re.findall(r"[A-Za-z]{4,}", body)) if x.lower() not in STOP and x.lower() not in qs]
             nums = list(dict.fromkeys(re.findall(r"\d+(?:\.\d+)?", body)))
             pick = (words[attempt * 4: attempt * 4 + 8] + nums[: 2 * attempt + 2]) or words[:8]
-            items.append({"id": cid, "quote": quote, "gist": f"{cid} attempt {attempt} covers " + " ".join(pick)})
-        rt(env, "mark-batch", h, "-", inp=json.dumps(items))
+            gist = f"{cid} attempt {attempt} is a chunk that covers " + " ".join(pick)
+            if attempt >= 3: gist = f"{cid} says: " + " ".join(w[: 12 + 6 * attempt])            # last resort: the chunk's own opening words (a script may copy text)
+            items.append({"id": cid, "quote": quote, "gist": gist})
+        rr = rt(env, "mark-batch", h, "-", inp=json.dumps(items))
+        if rr.returncode: row["last_refusal"] = " ".join(rr.stderr.split())[:300]
     st = rt(env, "status", h).stdout; row["coverage"] = (re.search(r"coverage (\S+ chunks)", st) or [None, "?"])[1]
     notes = pathlib.Path(tempfile.mkdtemp()) / "n.md"; items = re.findall(r"NOT READ (\S+) ([^:]+):", st)
     more = re.search(r"more NOT READ: (.*?)\. Name every", st); extra = [x.strip() for x in more.group(1).split(",")] if more else []

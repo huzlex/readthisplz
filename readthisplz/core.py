@@ -1343,6 +1343,9 @@ def gist_error(txt: str, quote: str, gist: str, common: set = frozenset()):
     if small: common = frozenset()
     u = units(norm(txt)); head = gist_terms(join_units(u[: max(len(u) * 2 // 3, 1)])) - gist_terms(quote) - common; g = gist_terms(gist) - common; cj = is_cjk(gist) or is_cjk(txt)
     shared = g & gist_terms(txt); body = g & head; need, need_body = ((4, 3) if cj else (3, 2)) if not small else ((3, 2) if cj else (2, 1))
+    have = gist_terms(txt) - common                                                          # a chunk of word fragments ('Un ite d St at es') has no term to share: ask for what it has
+    need = min(need, len(have)); need_body = min(need_body, len(head))
+    if len(have) < 3: return None            # 2 stray fragments ('ilip', 'olom') are not terms a reader could use: noise, nothing to check.                                                                # nothing to check: the quote proof (6 words, 16 letters, from the last third) stays
     if len(shared) >= need and len(body) >= need_body: return None
     seen = []                                                      # hint: real words and numbers from the body, spread over it, in reading order
     for w in re.findall(r"[^\W_]+(?:[.,]\d+)*", unicodedata.normalize("NFKC", join_units(u[: max(len(u) * 2 // 3, 1)])).lower()):
@@ -1359,14 +1362,18 @@ def mark_one_inner(outdir, d, cid, quote, gist, apply=True):
     if e.get("tries", 0) >= MAX_TRIES: return f"locked: {MAX_TRIES} wrong tries on this chunk. Guessing does not work. Run `extract --force` to start again, then read the chunk"
     i = d["chunks"].index(e)
     q = norm(quote)
-    need = 12 if is_cjk(q) else MIN_QUOTE_WORDS
+    txt = chunk_text(outdir, cid); tail = tail_third(txt); tsq = squash(tail)
+    short_tail = not is_cjk(q) and len(tsq) < 16                           # a chart of symbols: its last third holds under 16 letters, so no 16-letter quote exists. The quote must then be the whole last third
+    need = 12 if is_cjk(q) else (min(MIN_QUOTE_WORDS, max(len(units(norm(tail))), 1)) if short_tail else MIN_QUOTE_WORDS)
     if ulen(q) < need: return f"quote under {need} " + ("characters" if is_cjk(q) else "words")
-    if len(squash(q)) < 6: return "quote has too few letters or digits to prove anything"             # an empty match would pass anywhere
-    if not is_cjk(q) and len(squash(q)) < 16: return "quote has too little text to prove anything: use 6+ real words (16+ letters in all)"       # 'a b c d e f' matches any 6 letters in a chunk
-    if any(c["quote"] and squash(c["quote"]) == squash(q) for c in d["chunks"] if c is not e): return "this quote is already used for another chunk"
-    txt = chunk_text(outdir, cid)
-    if squash(q) not in squash(tail_third(txt)):                           # case, hyphens and spacing may differ: the letters must match
-        return f"quote is not from the LAST THIRD of this chunk ({tail_hint(txt, True)}). Read it and copy 6+ words from there."
+    if short_tail:
+        if (tsq and squash(q) != tsq) or (not tsq and norm(q) not in norm(tail)): return f"this chunk holds almost no text. Copy its whole last third ({tail_hint(txt, True)})"
+    else:
+        if len(squash(q)) < 6: return "quote has too few letters or digits to prove anything"             # an empty match would pass anywhere
+        if not is_cjk(q) and len(squash(q)) < 16: return "quote has too little text to prove anything: use 6+ real words (16+ letters in all)"       # 'a b c d e f' matches any 6 letters in a chunk
+        if any(c["quote"] and squash(c["quote"]) == squash(q) for c in d["chunks"] if c is not e): return "this quote is already used for another chunk"
+        if squash(q) not in tsq:                                           # case, hyphens and spacing may differ: the letters must match
+            return f"quote is not from the LAST THIRD of this chunk ({tail_hint(txt, True)}). Read it and copy 6+ words from there."
     if ulen(gist) < (10 if is_cjk(gist) else 5): return "gist too short (5 words, or 10 characters in Chinese or Japanese)"
     if ulen(gist) > (150 if is_cjk(gist) else 60): return "gist too long: one sentence, 60 words at most"             # a long list of common words fits every chunk
     if any(c["gist"] and squash(c["gist"]) == squash(gist) for c in d["chunks"] if c is not e): return "this gist is already used for another chunk"

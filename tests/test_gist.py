@@ -428,3 +428,29 @@ class FactsBanner(Case):
         env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("p.txt", txt)], env=env)); r = cli(["facts", h], env=env)
         self.assertIn("Title: Values in the Wild:", r.stdout); self.assertNotIn("Title: Published", r.stdout)
         self.assertIn("Saffron Huang", r.stdout); self.assertIn("Deep Ganguli", r.stdout); self.assertNotIn("Ledger Pipeline Report", r.stdout.split("OVERVIEW")[0])
+
+
+class FragmentChunks(Case):
+    """Measured on 35 real PDFs: a map figure whose labels are split ('Un ite d St at es') has no word of 4 letters, so no gist could ever pass."""
+    FIG = "[FIGURE TEXT Fig 2, page 13: only the text printed inside the figure (axis labels), read from the PDF text layer.]\n" + "\n".join(["Un", "ite", "d St", "at", "es", "Ind", "ia", "Br", "az", "il", "J", "So apa", "ut n", "Kin", "gd", "o"])
+    def setUp(self):
+        from readthisplz import core; self.core = core; self.old = os.environ.get("RR_GIST_CHECK"); os.environ["RR_GIST_CHECK"] = "on"
+    def tearDown(self):
+        if self.old is None: os.environ.pop("RR_GIST_CHECK", None)
+        else: os.environ["RR_GIST_CHECK"] = self.old
+    def test_a_chunk_with_no_usable_term_accepts_a_gist_about_the_figure(self):
+        self.assertIsNone(self.core.gist_error(self.FIG, "Kin gd o", "A map figure with country labels split into fragments of letters"))
+    def test_a_chunk_with_terms_still_refuses_a_generic_gist(self):
+        t = "[FIGURE TEXT Fig 3: x]\nSparse admission\nFull-view Fallback\nNative Lossless\nCompact View\nEvidence State\nRead Intent Protocol"
+        self.assertIsNotNone(self.core.gist_error(t, "Compact View", "A generic figure about things and other stuff here"))
+
+
+class SymbolChunks(Case):
+    """Measured on 35 real PDFs: a figure of symbols ('+S + d - + + +') has under 16 letters in its last third, so no quote could pass."""
+    def test_a_chunk_with_almost_no_text_takes_its_whole_last_third_as_the_quote(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache), "RR_GIST_CHECK": "off"}
+        body = "\n".join(["+S", "+", "d", "-", "+", "+", "+", "+"] * 14)
+        f = self.doc("sym.txt", "Symbol Chart Report\n\n" + body + "\n"); h = self.workdir(cli(["extract", f], env=env))
+        t = (pathlib.Path(h) / "chunks" / "c001.txt").read_text(); w = t.split(); tail = " ".join(w[len(w) * 2 // 3:])
+        r = cli(["mark", h, "c001", "--quote", " ".join(w[:8]), "--gist", "a chart made only of plus and minus signs"], env=env); self.assertEqual(r.returncode, 1)     # a head quote is still refused
+        r = cli(["mark", h, "c001", "--quote", tail, "--gist", "a chart made only of plus and minus signs"], env=env); self.assertEqual(r.returncode, 0, r.stderr)
