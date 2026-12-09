@@ -36,12 +36,31 @@ def one(path, cache):
             items.append({"id": cid, "quote": quote, "gist": f"{cid} covers " + " ".join(rare)})
         r = rt(env, "mark-batch", h, "-", inp=json.dumps(items))
         row["refused"] = row.get("refused", 0) + (1 if "REFUSE" in r.stderr else 0); out = rt(env, "read", str(path)).stdout
+    for attempt in range(1, 6):                                                           # chunks the first gist did not satisfy: try other terms, like an agent that rewrites a refused gist
+        miss = re.search(r"missing: (.*)", rt(env, "status", h).stdout)
+        if not miss: break
+        ids = [x.strip() for x in miss.group(1).split(",") if x.strip()]; items = []
+        for cid in ids:
+            t = (pathlib.Path(cache) / h / "chunks" / f"{cid}.txt").read_text(); t = re.sub(r"(?m)^\[(?:FIGURE TEXT|EQUATION TEXT|TABLE)[^\]]*\]\s*$", "", t)
+            w = t.split(); quote = " ".join(w[-12:-4]) if len(w) >= 20 else " ".join(w[-8:])
+            if len(re.sub(r"\W", "", quote)) < 16: quote = " ".join(w[-16:])
+            body = t[: max(len(t) * 2 // 3, 1)]; qs = set(re.findall(r"[a-z]{4,}", quote.lower()))
+            words = [x for x in dict.fromkeys(re.findall(r"[A-Za-z]{4,}", body)) if x.lower() not in STOP and x.lower() not in qs]
+            nums = list(dict.fromkeys(re.findall(r"\d+(?:\.\d+)?", body)))
+            pick = (words[attempt * 4: attempt * 4 + 8] + nums[: 2 * attempt + 2]) or words[:8]
+            items.append({"id": cid, "quote": quote, "gist": f"{cid} attempt {attempt} covers " + " ".join(pick)})
+        rt(env, "mark-batch", h, "-", inp=json.dumps(items))
     st = rt(env, "status", h).stdout; row["coverage"] = (re.search(r"coverage (\S+ chunks)", st) or [None, "?"])[1]
     notes = pathlib.Path(tempfile.mkdtemp()) / "n.md"; items = re.findall(r"NOT READ (\S+) ([^:]+):", st)
     more = re.search(r"more NOT READ: (.*?)\. Name every", st); extra = [x.strip() for x in more.group(1).split(",")] if more else []
     fl = rt(env, "facts", h, "--line").stdout.strip()
     notes.write_text(fl + "\nA claim (c001).\n\nNot read: " + ", ".join(["Reference list"] + [f"{i} {lbl}" for i, lbl in items] + [lbl for _, lbl in items] + extra) + "\n")
     t1 = time.time(); v = rt(env, "verify", h, str(notes), "--source", str(path)); row["verify_s"] = round(time.time() - t1, 1)
+    for _ in range(6):                                                                   # name every unread item verify asks for, as an agent would
+        ask = re.findall(r"notes must list unread (.+?) \((\w+), ", v.stdout)
+        if not ask: break
+        notes.write_text(notes.read_text().rstrip("\n") + ", " + ", ".join(f"{lbl}, {i}" for lbl, i in ask) + "\n")
+        v = rt(env, "verify", h, str(notes), "--source", str(path))
     alarms = [l for l in v.stdout.splitlines() if re.search(r"fresh extraction|differ|cache was|ledger was|outside the system|is a link|changed after", l)]
     row["verify"] = "PASS" if v.returncode == 0 else "FAIL"; row["false_alarms"] = alarms[:2]; row["other_fail"] = [l[:90] for l in v.stdout.splitlines() if l.startswith("FAIL") and l not in alarms][:2]
     c = pathlib.Path(cache) / h / "chunks" / "c001.txt"
