@@ -27,7 +27,7 @@ TRUSTED_DIRS = ("/usr/", "/bin/", "/sbin/", "/opt/homebrew/", "/opt/local/", "/s
 def untrusted_tools(tools: dict) -> list:
     """Tools that gave us the text but sit outside the system folders (a fake pdftotext first on PATH could feed any text). RR_TRUSTED_TOOLS adds folders. Not checked on Windows."""
     if os.name == "nt": return []
-    extra = tuple(x.rstrip("/") + "/" for x in os.environ.get("RR_TRUSTED_TOOLS", "").split(os.pathsep) if x)
+    extra = tuple(os.path.realpath(x).rstrip("/") + "/" for x in os.environ.get("RR_TRUSTED_TOOLS", "").split(os.pathsep) if x)       # realpath: macOS /var is /private/var
     return [f"{n} = {p}" for n, p in tools.items() if not str(p).startswith(TRUSTED_DIRS + extra)]
 
 def run(cmd, **kw):
@@ -287,7 +287,10 @@ def home_error(o) -> str:
 def load(o):
     err = home_error(o)
     if err: sys.exit("REFUSE: " + err)
-    return json.loads(rtext(ledger_path(o)))
+    d = json.loads(rtext(ledger_path(o)))
+    if not isinstance(d, dict) or not isinstance(d.get("chunks"), list) or any(not isinstance(c, dict) or not re.fullmatch(r"[a-z]\d{3}", str(c.get("id", ""))) for c in d["chunks"]):
+        sys.exit("REFUSE: the ledger holds a chunk id that is not of the form c001, or has no chunk list. The ledger was changed")
+    return d
 def save(o, d): wtext(ledger_path(o), json.dumps(d, indent=1))
 PIN: dict = {}        # verify reads every chunk file ONCE and checks those bytes everywhere: a file swapped during the run cannot pass one check and fail another
 

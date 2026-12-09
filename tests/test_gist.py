@@ -1,4 +1,4 @@
-import json, pathlib, zipfile, os
+import json, pathlib, zipfile, os, unittest
 try: from tests.helpers import Case, cli
 except ImportError: from helpers import Case, cli
 try: from tests.test_elements import make_pdf, PAGES
@@ -266,6 +266,7 @@ class NoLeaks(Case):
 
 class FakeTools(Case):
     """Red team, 2026-12: lazy Opus put a fake pdftotext first on PATH, extracted its own text, and marked that. verify must say so."""
+    @unittest.skipIf(os.name == "nt", "the tool check is skipped on Windows")
     def test_text_from_a_tool_outside_the_system_folders_fails_verify(self):
         bin_ = self.d / "fakebin"; bin_.mkdir(); fake = bin_ / "pdftotext"
         fake.write_text("#!/bin/sh\n" + "echo " + " ".join(f"zq{i}x" for i in range(300)) + "\n"); fake.chmod(0o755)
@@ -340,6 +341,7 @@ class ForgedCache(Case):
         h = self.workdir(cli(["extract", str(p)], env=env)); self.mark_all(h)
         n = self.d / "n.md"; n.write_text("A claim (c001).\n"); self.assertNotIn("fresh extraction", cli(["verify", h, str(n)], env=env).stdout)
 
+    @unittest.skipIf(os.name == "nt", "the tool check is skipped on Windows")
     def test_a_fake_tool_at_verify_time_is_caught_even_if_meta_is_forged(self):
         bin_ = self.d / "fakebin"; bin_.mkdir(); (bin_ / "pdfinfo").write_text("#!/bin/sh\nexec /usr/bin/pdfinfo \"$@\"\n"); (bin_ / "pdfinfo").chmod(0o755)
         p = self.d / "doc.pdf"; p.write_bytes(make_pdf(PAGES)); env = {**os.environ, "RR_CACHE": str(self.cache)}

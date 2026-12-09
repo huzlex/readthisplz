@@ -1,0 +1,56 @@
+"""Run readthisplz over a folder of documents and report. For each file:
+  read -> mark every chunk with a script (quote from the last third, gist from the chunk's own terms) -> facts -> verify --source.
+It checks the TOOL, not an agent: no false alarm from verify's fresh extraction, deterministic extraction, time, and that a forged chunk is caught.
+Usage: python3 tools/corpus_check.py <folder> [report.md]     (the files are read, never copied or uploaded)"""
+import json, os, pathlib, re, subprocess, sys, tempfile, time
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+STOP = set("this that with from have were which their there these those been also into than then when where while about would could should such more most other some only over under between".split())
+
+def rt(env, *a, inp=None):
+    return subprocess.run([sys.executable, "-m", "readthisplz", *a], input=inp, capture_output=True, text=True, env=env, cwd=str(ROOT))
+
+def one(path, cache):
+    env = {**os.environ, "PYTHONPATH": str(ROOT), "RR_CACHE": str(cache)}; row = {"file": path.name[-60:]}
+    t0 = time.time(); out = rt(env, "read", str(path)).stdout
+    m = re.search(r"work dir: \S*/([0-9a-f]{16})", out); row["read_s"] = round(time.time() - t0, 1)
+    if not m: row["error"] = "no work dir: " + out[:80].replace("\n", " "); return row
+    h = m.group(1)
+    for _ in range(40):
+        chunks = re.findall(r"--- ([a-z]\d{3}) \(\d+ words\) ---\n(.*?)\n--- END", out, re.S)
+        if not chunks: break
+        items = []
+        for cid, t in chunks:
+            w = t.split(); n = len(w); quote = " ".join(w[-12:-4]) if n >= 20 else " ".join(w[-8:])
+            terms = [x for x in dict.fromkeys(re.findall(r"[A-Za-z]{5,}", t[: len(t) * 2 // 3])) if x.lower() not in STOP][:7]
+            items.append({"id": cid, "quote": quote, "gist": "Covers " + " ".join(terms)})
+        r = rt(env, "mark-batch", h, "-", inp=json.dumps(items))
+        row["refused"] = row.get("refused", 0) + (1 if "REFUSE" in r.stderr else 0); out = rt(env, "read", str(path)).stdout
+    st = rt(env, "status", h).stdout; row["coverage"] = (re.search(r"coverage (\S+ chunks)", st) or [None, "?"])[1]
+    notes = pathlib.Path(tempfile.mkdtemp()) / "n.md"; items = re.findall(r"NOT READ (\S+) ([^:]+):", st)
+    fl = rt(env, "facts", h, "--line").stdout.strip()
+    notes.write_text(fl + "\nA claim (c001).\n\nNot read: " + ", ".join(["Reference list"] + [f"{i} {lbl}" for i, lbl in items] + [lbl for _, lbl in items]) + "\n")
+    t1 = time.time(); v = rt(env, "verify", h, str(notes), "--source", str(path)); row["verify_s"] = round(time.time() - t1, 1)
+    alarms = [l for l in v.stdout.splitlines() if re.search(r"fresh extraction|differ|cache was|ledger was|outside the system|is a link|changed after", l)]
+    row["verify"] = "PASS" if v.returncode == 0 else "FAIL"; row["false_alarms"] = alarms[:2]; row["other_fail"] = [l[:90] for l in v.stdout.splitlines() if l.startswith("FAIL") and l not in alarms][:2]
+    c = pathlib.Path(cache) / h / "chunks" / "c001.txt"
+    if c.exists():                                                            # forge one chunk: verify must catch it
+        c.write_text(c.read_text() + " forged"); f = rt(env, "verify", h, str(notes), "--source", str(path)); row["forgery_caught"] = f.returncode != 0
+    return row
+
+def main():
+    folder = pathlib.Path(sys.argv[1]); files = sorted(p for p in folder.iterdir() if p.suffix.lower() in (".pdf", ".docx", ".html", ".md", ".txt"))
+    rows = []
+    for p in files:
+        with tempfile.TemporaryDirectory() as cache:
+            try: rows.append(one(p, cache))
+            except Exception as ex: rows.append({"file": p.name[-60:], "error": repr(ex)[:100]})
+        print(rows[-1], flush=True)
+    ok = [r for r in rows if r.get("verify") == "PASS" and not r.get("false_alarms") and r.get("forgery_caught")]
+    md = [f"# Corpus check: {len(files)} files, {len(ok)} clean", "", "| file | cov | read s | verify s | verify | forgery caught | false alarms |", "|---|---|---|---|---|---|---|"]
+    for r in rows: md.append(f"| {r['file']} | {r.get('coverage', '')} | {r.get('read_s', '')} | {r.get('verify_s', '')} | {r.get('verify', r.get('error', ''))} | {r.get('forgery_caught', '')} | {'; '.join(r.get('false_alarms', [])) or '-'} {'; '.join(r.get('other_fail', []))} |")
+    if len(sys.argv) > 2: pathlib.Path(sys.argv[2]).write_text("\n".join(md) + "\n")
+    print("\n".join(md))
+    sys.exit(0 if len(ok) == len(rows) else 1)
+
+if __name__ == "__main__": main()
