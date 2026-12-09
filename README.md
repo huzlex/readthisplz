@@ -56,11 +56,11 @@ Start a new agent session. Then type `/rtplz <file>`. Any agent with a shell can
 
 | System | Status |
 | --- | --- |
-| Linux | Tested by hand. 47 tests pass. |
-| macOS | Written to work. Not yet verified. |
-| Windows | Written to work (UTF-8 files, safe file names, no shell scripts). Not yet verified. |
+| Linux | 47 tests pass on GitHub Actions (Ubuntu, Python 3.10 and 3.12). Also used by hand. |
+| macOS | 47 tests pass on GitHub Actions (Python 3.10 and 3.12). Not used by hand. |
+| Windows | 47 tests pass on GitHub Actions (Python 3.10 and 3.12). Not used by hand. |
 
-Automated tests for all three run on GitHub Actions on every push, for Python 3.10 and 3.12. Check the Actions tab. Treat macOS and Windows as unverified until it is green. If something fails, open an issue and paste the output of `rtplz doctor`.
+The tests use small generated PDFs with poppler installed by the workflow. They do not cover real-world PDFs, scans or other agents on macOS and Windows. If something fails for you, open an issue and paste the output of `rtplz doctor`.
 
 ## Quick start
 
@@ -153,6 +153,6 @@ These are not fixed, and the tool does not hide them.
 7. **Tables cost tokens.** Table pages are read twice, once as prose and once in layout mode. One 39-page paper (arXiv 2607.12161) grew by about 60%. Use `--tables skip` to drop them. They are then listed as NOT READ.
 8. **A wrong row passes.** The number check tests that a number is in the source, not that it sits in the right row. Viewing the table page is the only mitigation.
 9. **A first read costs the full tokens of the paper.** The saving comes from `recall` afterwards.
-10. **Tested by hand only on Linux, in Claude Code**, on two text PDFs from arXiv: 2608.22237 ("Read Less, Solve More") and 2607.12161 ("Token Reduction Is Not Cost Reduction"). Not tested by hand on macOS, Windows, other agents, scanned files, non-English PDFs or right-to-left layouts.
+10. **Used by hand only on Linux, in Claude Code**, on two text PDFs from arXiv: 2608.22237 ("Read Less, Solve More") and 2607.12161 ("Token Reduction Is Not Cost Reduction"). Not used by hand on macOS, Windows, other agents, scanned files, non-English PDFs or right-to-left layouts.
 
 More answers: [FAQ.md](FAQ.md). Tests: `python3 -m unittest discover -s tests -t .`. License: MIT.

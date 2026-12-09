@@ -49,7 +49,7 @@ In `~/.claude/readthisplz-cache/`. The skill sends nothing over the network.
 Yes. `rtplz` is a normal command line program. Any agent or person with a shell can run the steps. Use `rtplz install --to <dir>` to drop the skill file into another agent's skills folder. I only tested Claude Code.
 
 **Does it work on Windows and macOS?**
-It is written to. It uses no shell scripts, reads and writes UTF-8, and makes safe file names. I tested it by hand only on Linux. GitHub Actions runs the tests on all three systems. Treat the other two as unverified until the Actions tab is green.
+It is written to. It uses no shell scripts, reads and writes UTF-8, and makes safe file names. The automated tests pass on all three systems on GitHub Actions. I used it by hand only on Linux, so treat real-world use on macOS and Windows as less proven.
 
 **`rtplz` says command not found.**
 Run `python -m readthisplz doctor` (Windows: `py -m readthisplz doctor`). If that works, add Python's scripts folder to PATH, or install with `pipx`.
