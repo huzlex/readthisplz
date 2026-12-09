@@ -91,7 +91,7 @@ Every figure, equation page, uncaptioned drawing and skipped table, grouped by t
 Yes. `rtplz extract https://...` downloads the page into the cache and reads it. Only `http` and `https` work, up to 60 MB. The page is fetched again on every `check`, so a changed page counts as new content. Pages behind a login, or built by JavaScript, give little text and are refused under 200 words.
 
 **Which documents does it read?**
-PDF, DOCX, PPTX, ODT, EPUB, RTF, HTML, TXT and MD. It uses only the Python standard library for the Office formats. Old `.doc`, `.ppt` and `.xls` files are not supported. Save them in the newer format first.
+PDF, DOCX, PPTX, ODT, EPUB, RTF, HTML, CSV, TSV, XLSX, TXT and MD. It uses only the Python standard library for the Office formats. Old `.doc`, `.ppt` and `.xls` files are not supported. Save them in the newer format first.
 
 **What happens to the junk on a web page (menus, "related articles", buttons)?**
 It is dropped. The reader keeps the page's `<article>` or `<main>` and removes navigation, headers, footers, forms, buttons and any block under a "Related articles" style heading. It also ignores the dates inside those blocks. Image alt text is kept as `[IMAGE: ...]`. This is a heuristic. A page with unusual markup can still leak some junk or lose a real section, so skim the first chunk.
@@ -101,3 +101,9 @@ They are counted and listed as "Images xN" under NOT READ. The notes must name t
 
 **Is it safe to point it at a file from the internet?**
 It reads the file as data. It never runs macros or scripts. It refuses Office files whose XML declares entities, and files with a part over 40 MB, because those can be decompression bombs. Text inside a document is treated as data, never as instructions.
+
+**Can it read a spreadsheet or a data set?**
+Yes: CSV, TSV and XLSX. Each sheet becomes a block with the row and column counts, the column names, and every row. The numbers can then be cited and checked by `verify`. Files over 20,000 rows are refused on purpose: reading them all would cost a lot, and a partial read would fake coverage. This tool makes an agent read the rows. It does not do statistics.
+
+**Why does it refuse a short web page or note?**
+The floor is 40 words for web pages and documents, and 200 for PDFs. A near-empty result usually means a page built by JavaScript, or a scan. Below the floor the tool refuses, so an agent cannot "summarise" nothing.

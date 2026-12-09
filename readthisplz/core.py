@@ -16,7 +16,7 @@
 """
 import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -148,6 +148,7 @@ def html_elements(p: pathlib.Path) -> list[dict]:
 def load_text(p: pathlib.Path) -> str:
     if p.suffix.lower() in (".html", ".htm"): return html_to_text(rtext(p))[1]
     if p.suffix.lower() in OFFICE: return doc_of(p)["text"]
+    if p.suffix.lower() in (".csv", ".tsv"): return read_csv_file(p)
     if p.suffix.lower() == ".pdf":
         r = run(["pdftotext"] + (["-layout"] if LAYOUT else []) + [str(p), "-"])
         if r.returncode: sys.exit(f"pdftotext failed: {r.stderr[:200]}")
@@ -195,8 +196,9 @@ def cmd_extract(a):
     out = pathlib.Path(a.outdir) if a.outdir else CACHE / sha_of(src)[:16]
     if (out / "ledger.json").exists() and not a.force:
         sys.exit(f"CACHED at {out}. Same bytes already extracted. Use recall, or --force to redo.")
-    if len(text.split()) < 200:
-        sys.exit("REFUSE: under 200 words extracted. A scanned PDF needs OCR first. A web page built by JavaScript needs a saved, rendered copy. Do not summarise.")
+    floor = 200 if src.suffix.lower() == ".pdf" else 40
+    if len(text.split()) < floor:
+        sys.exit(f"REFUSE: under {floor} words extracted. A scanned PDF needs OCR first. A web page built by JavaScript needs a saved, rendered copy. Do not summarise.")
     (out / "chunks").mkdir(parents=True, exist_ok=True)
     warn = []
     if "(cid:" in text: warn.append("font glyphs lost: '(cid:' found. Equations and symbols may be missing.")
@@ -239,14 +241,14 @@ def cmd_extract(a):
 
 
 CACHE = pathlib.Path(os.environ.get("RR_CACHE", pathlib.Path.home() / ".claude" / "readthisplz-cache"))
-EXTS = {".pdf", ".txt", ".md", ".html", ".htm", ".docx", ".pptx", ".odt", ".epub", ".rtf"}
+EXTS = {".pdf", ".txt", ".md", ".html", ".htm", ".docx", ".pptx", ".odt", ".epub", ".rtf", ".csv", ".tsv", ".xlsx"}
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
 SEARCH_ROOTS = ["~/Downloads", "~/Documents", "~/Desktop"]
 
 
 # ---------------------------------------------------------------- documents (stdlib only) and URLs
-OFFICE = {".docx", ".pptx", ".odt", ".epub", ".rtf"}
+OFFICE = {".docx", ".pptx", ".odt", ".epub", ".rtf", ".xlsx"}
 ZIP_MEMBER_MAX = 40 * 1024 * 1024
 
 def _zread(z, name: str) -> bytes:
@@ -357,6 +359,7 @@ def read_document(p: pathlib.Path) -> dict:
     """{'text', 'title', 'images', 'meta'} for docx / pptx / odt / epub / rtf. Standard library only."""
     import zipfile
     sx = p.suffix.lower()
+    if sx == ".xlsx": return read_xlsx(p)
     if sx == ".rtf": return {"text": _rtf(rtext(p)), "title": "", "images": [], "meta": {}}
     try: z = zipfile.ZipFile(p)
     except zipfile.BadZipFile: sys.exit(f"REFUSE: {p.name} is not a valid {sx[1:]} file (not a zip archive).")
@@ -366,6 +369,76 @@ def read_document(p: pathlib.Path) -> dict:
         meta = _meta(z, mname)
     return {"text": text, "title": ws(meta.get("title", "")), "images": imgs, "meta": meta}
 
+# ---------------------------------------------------------------- data sets: CSV, TSV, XLSX (stdlib only)
+MAX_ROWS = int(os.environ.get("RR_MAX_ROWS", "20000"))      # rows per sheet. Over this the tool REFUSES: a silent cut would fake coverage.
+DATA = {".csv", ".tsv", ".xlsx"}
+
+def _col_index(ref: str) -> int:
+    letters = re.match(r"[A-Z]+", ref.upper()).group(0); n = 0
+    for ch in letters: n = n * 26 + ord(ch) - 64
+    return n - 1
+
+def _render_table(name: str, rows: list[list[str]], note: str = "") -> str:
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    if not rows: return f"[DATASET {name}: empty]"
+    cols = max(len(r) for r in rows); head = rows[0] + [""] * (cols - len(rows[0]))
+    lines = [f"[DATASET {name}: {len(rows)} rows x {cols} columns{note}]", "columns: " + " | ".join(ws(c) for c in head)]
+    lines += [" | ".join(ws(c) for c in r + [""] * (cols - len(r))) for r in rows[1:]]
+    return "\n".join(lines)
+
+def read_csv_file(p: pathlib.Path) -> str:
+    import csv, io
+    raw = p.read_bytes()
+    try: text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError: text = raw.decode("cp1252", "replace")
+    delim = "\t" if p.suffix.lower() == ".tsv" else ","
+    if p.suffix.lower() == ".csv":
+        try: delim = csv.Sniffer().sniff(text[:8192], delimiters=",;\t|").delimiter
+        except csv.Error: pass
+    csv.field_size_limit(10 ** 7); rows = []
+    for r in csv.reader(io.StringIO(text, newline=""), delimiter=delim):
+        rows.append(r)
+        if len(rows) > MAX_ROWS + 1: sys.exit(f"REFUSE: {p.name} has more than {MAX_ROWS:,} rows. Reading them all would cost a fortune and a partial read would fake coverage. Use a data tool, or raise RR_MAX_ROWS on purpose.")
+    return _render_table(p.stem, rows, f", delimiter {delim!r}")
+
+def _shared_strings(z) -> list[str]:
+    if "xl/sharedStrings.xml" not in z.namelist(): return []
+    root = _xml(_zread(z, "xl/sharedStrings.xml"))
+    return ["".join(t.text or "" for t in si.iter() if _local(t.tag) == "t") for si in root if _local(si.tag) == "si"]
+
+def read_xlsx(p: pathlib.Path) -> dict:
+    import zipfile
+    try: z = zipfile.ZipFile(p)
+    except zipfile.BadZipFile: sys.exit(f"REFUSE: {p.name} is not a valid xlsx file (not a zip archive).")
+    with z:
+        try:
+            wb = _xml(_zread(z, "xl/workbook.xml")); rels = _xml(_zread(z, "xl/_rels/workbook.xml.rels"))
+        except KeyError as e: sys.exit(f"REFUSE: {p.name} is missing a required part ({e}). Is it really an xlsx?")
+        target = {r.get("Id"): r.get("Target", "") for r in rels}; strings = _shared_strings(z); parts = []
+        for sh in (e for e in wb.iter() if _local(e.tag) == "sheet"):
+            rid = next((v for k, v in sh.attrib.items() if k.endswith("}id")), ""); t = target.get(rid, "")
+            path = t.lstrip("/") if t.startswith("/") else "xl/" + t
+            if path not in z.namelist(): parts.append(f"[SHEET {sh.get('name')}: missing part {path}]"); continue
+            rows = []
+            for row in _xml(_zread(z, path)).iter():
+                if _local(row.tag) != "row": continue
+                cells = {}
+                for c in row:
+                    if _local(c.tag) != "c": continue
+                    v = next((x for x in c if _local(x.tag) == "v"), None); typ = c.get("t", ""); val = ""
+                    if typ == "s" and v is not None and (v.text or "").isdigit(): val = strings[int(v.text)] if int(v.text) < len(strings) else ""
+                    elif typ == "inlineStr": val = "".join(t.text or "" for t in c.iter() if _local(t.tag) == "t")
+                    elif typ == "b": val = "TRUE" if v is not None and v.text == "1" else "FALSE"
+                    elif v is not None: val = v.text or ""
+                    if val != "": cells[_col_index(c.get("r", "A1"))] = val
+                if cells: rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
+                if len(rows) > MAX_ROWS + 1: sys.exit(f"REFUSE: sheet '{sh.get('name')}' has more than {MAX_ROWS:,} rows. A partial read would fake coverage. Use a data tool, or raise RR_MAX_ROWS on purpose.")
+            hid = ", HIDDEN sheet" if sh.get("state") in ("hidden", "veryHidden") else ""
+            parts.append(_render_table(f"{sh.get('name')}", rows, hid))
+        names = z.namelist(); media = [n for n in names if n.startswith("xl/media/")]; charts = [n for n in names if re.match(r"xl/charts/chart\d+\.xml", n)]
+        meta = _meta(z, "docProps/core.xml")
+    return {"text": "\n\n".join(parts), "title": norm(meta.get("title", "")), "images": media + charts, "meta": meta}
+
 _DOC_CACHE: dict = {}
 def doc_of(p: pathlib.Path) -> dict:
     k = (str(p.resolve()), p.stat().st_mtime_ns)
@@ -374,12 +447,13 @@ def doc_of(p: pathlib.Path) -> dict:
 
 def doc_elements(p: pathlib.Path) -> list[dict]:
     n = len(doc_of(p)["images"])
-    return [{"id": "F01", "kind": "figure", "label": f"Images x{n}", "page": 0, "no_render": True}] if n else []
+    return [{"id": "F01", "kind": "figure", "label": f"Images x{n}" if p.suffix.lower() != ".xlsx" else f"Charts/images x{n}", "page": 0, "no_render": True}] if n else []
 
 MIME_EXT = {"application/pdf": ".pdf", "text/html": ".html", "application/xhtml+xml": ".html", "text/plain": ".txt", "text/markdown": ".md",
             "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
             "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
-            "application/vnd.oasis.opendocument.text": ".odt", "application/epub+zip": ".epub", "application/rtf": ".rtf", "text/rtf": ".rtf"}
+            "application/vnd.oasis.opendocument.text": ".odt", "application/epub+zip": ".epub", "application/rtf": ".rtf", "text/rtf": ".rtf", "text/csv": ".csv", "text/tab-separated-values": ".tsv",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx"}
 URL_MAX = 60 * 1024 * 1024
 
 def is_url(s: str) -> bool: return bool(re.match(r"(?i)^[a-z][a-z0-9+.-]*://", s))

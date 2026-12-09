@@ -1,7 +1,7 @@
 ---
 name: readthisplz
 description: >
-  Read a whole paper, web page (URL or saved), document (PDF, DOCX, PPTX, ODT, EPUB, RTF, TXT, MD) or folder of them for real, make notes and a keyword vault, and
+  Read a whole paper, web page (URL or saved), document (PDF, DOCX, PPTX, ODT, EPUB, RTF, TXT, MD) or data set (CSV, TSV, XLSX) or folder of them for real, make notes and a keyword vault, and
   cache the extract so it is never re-read. Detects new vs already-read files by hash, and
   shows version evidence from file names, folders and the text. Scans for tables, diagrams/figures
   and equations, reads tables in layout mode, makes figures and equations viewable, and names

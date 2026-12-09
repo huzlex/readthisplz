@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "readthisplz"
-version = "0.3.0"
-description = "Make an AI agent really read a whole paper, web page or document (PDF, DOCX, PPTX, ODT, EPUB, RTF, HTML, URL), then cache the extract. Names what it could not read."
+version = "0.4.0"
+description = "Make an AI agent really read a whole paper, web page or document (PDF, DOCX, PPTX, ODT, EPUB, RTF, HTML, CSV, TSV, XLSX, URL), then cache the extract. Names what it could not read."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
