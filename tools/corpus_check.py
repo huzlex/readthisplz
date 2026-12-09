@@ -45,16 +45,18 @@ def one(path, cache):
         if not miss: break
         ids = [x.strip() for x in miss.group(1).split(",") if x.strip()]; items = []
         for cid in ids:
-            t = (pathlib.Path(cache) / h / "chunks" / f"{cid}.txt").read_text(); t = re.sub(r"(?m)^\[(?:FIGURE TEXT|EQUATION TEXT|TABLE)[^\]]*\]\s*$", "", t)
-            w = t.split(); k = 3 * attempt                                                    # a table caption can repeat words of another chunk: move the quote window on each retry
-            quote = " ".join(w[-12 - k:-4 - k]) if len(w) >= 20 + k else " ".join(w[-8 - k:] if len(w) > 8 + k else w[-8:])
-            if len(re.sub(r"\W", "", quote)) < 16: quote = " ".join(w[-16 - k:-k or None])
+            full = (pathlib.Path(cache) / h / "chunks" / f"{cid}.txt").read_text(); t = re.sub(r"(?m)^\[(?:FIGURE TEXT|EQUATION TEXT|TABLE)[^\]]*\]\s*$", "", full)
+            w = full.split(); k = 3 * attempt                                                 # quote windows count words of the whole chunk, header line included, like the tool                                                    # a table caption can repeat words of another chunk: move the quote window on each retry
+            lo = len(w) * 2 // 3; st = max(lo, len(w) - 12 - k); quote = " ".join(w[st:st + 8])         # the window moves back on each retry, but never out of the last third
+            if len(re.sub(r"\W", "", quote)) < 16 or len(w[st:st + 8]) < 6: quote = " ".join(w[lo:])
+            tail3 = " ".join(w[len(w) * 2 // 3:])
+            if len(re.sub(r"[^A-Za-z0-9]", "", tail3)) < 16: quote = tail3                       # a chunk of symbols: the tool asks for its whole last third
             body = t[: max(len(t) * 2 // 3, 1)]; qs = set(re.findall(r"[a-z]{4,}", quote.lower()))
             words = [x for x in dict.fromkeys(re.findall(r"[A-Za-z]{4,}", body)) if x.lower() not in STOP and x.lower() not in qs]
             nums = list(dict.fromkeys(re.findall(r"\d+(?:\.\d+)?", body)))
-            pick = (words[attempt * 4: attempt * 4 + 8] + nums[: 2 * attempt + 2]) or words[:8]
+            pick = (words[attempt * 4: attempt * 4 + 8] if len(words) > attempt * 4 + 3 else words[:8]) + nums[: 2 * attempt + 2]
             gist = f"{cid} attempt {attempt} is a chunk that covers " + " ".join(pick)
-            if attempt >= 3: gist = f"{cid} says: " + " ".join(w[: 12 + 6 * attempt])            # last resort: the chunk's own opening words (a script may copy text)
+            if attempt >= 3: gist = f"{cid} says: " + " ".join(t.split()[: 12 + 6 * attempt]) + " " + " ".join(words[:8])            # last resort: the chunk's own opening words (a script may copy text)
             items.append({"id": cid, "quote": quote, "gist": gist})
         rr = rt(env, "mark-batch", h, "-", inp=json.dumps(items))
         if rr.returncode: row["last_refusal"] = " ".join(rr.stderr.split())[:300]
