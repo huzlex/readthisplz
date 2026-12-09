@@ -1,5 +1,6 @@
 import json, pathlib, subprocess, sys, os
-from helpers import Case, ROOT
+try: from tests.helpers import Case, ROOT
+except ImportError: from helpers import Case, ROOT
 
 def body(tag, paras=5): return "\n\n".join(" ".join(f"{tag}{n}x{i}" for i in range(250)) for n in range(paras))
 TITLE = "On the Convexity of Widget Markets\n\nAbstract. We study widgets.\n\n"
