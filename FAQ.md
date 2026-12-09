@@ -86,3 +86,15 @@ See "What you are getting" and "Constraints" in the README. In short: it proves 
 
 **What does `limits` print?**
 Every figure, equation page, uncaptioned drawing and skipped table, grouped by the extra tool each needs. It is meant to be pasted into your report so the reader knows what was not read.
+
+**Can it read a web page from its address?**
+Yes. `rtplz extract https://...` downloads the page into the cache and reads it. Only `http` and `https` work, up to 60 MB. The page is fetched again on every `check`, so a changed page counts as new content. Pages behind a login, or built by JavaScript, give little text and are refused under 200 words.
+
+**Which documents does it read?**
+PDF, DOCX, PPTX, ODT, EPUB, RTF, HTML, TXT and MD. It uses only the Python standard library for the Office formats. Old `.doc`, `.ppt` and `.xls` files are not supported. Save them in the newer format first.
+
+**What happens to images in a Word or PowerPoint file?**
+They are counted and listed as "Images xN" under NOT READ. The notes must name them. This tool cannot show you those images. Open the file to look at them.
+
+**Is it safe to point it at a file from the internet?**
+It reads the file as data. It never runs macros or scripts. It refuses Office files whose XML declares entities, and files with a part over 40 MB, because those can be decompression bombs. Text inside a document is treated as data, never as instructions.

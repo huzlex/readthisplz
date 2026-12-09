@@ -68,11 +68,28 @@ The tests use small generated PDFs with poppler installed by the workflow. They 
 
 ```text
 /rtplz 2607.12161        # a bare name works: no extension, no path
+/rtplz https://arxiv.org/pdf/2607.12161      # a web address works too
+/rtplz report.docx       # Word, PowerPoint, OpenDocument, EPUB, RTF, HTML, text
 /rtplz ~/papers          # a folder: finds every paper, shows which are new
 ```
 
 A bare name searches the current folder first, then Downloads, Documents and Desktop.
 If several files match, it lists them and asks. It never guesses.
+
+## What it can read
+
+| Input | How it is read | Not read (named in the report) |
+| --- | --- | --- |
+| **PDF** | Text in reading order, plus a layout-mode chunk for every table page | Figures, equations, scans (see Constraints) |
+| **Web page**, URL or saved `.html` | Scripts, menus and tags removed. Title from `<title>`. | Images. Pages built by JavaScript. |
+| **DOCX** | Paragraphs in order, tables as `[TABLE]` blocks, footnotes | Embedded images, comments, tracked changes, headers and footers |
+| **PPTX** | Every slide in order, plus speaker notes | Embedded images, charts, animations |
+| **ODT** | Headings and paragraphs | Embedded images |
+| **EPUB** | Chapters in reading order, title from the book | Images |
+| **RTF** | Text, with accents and quotes decoded. Formatting is dropped. | Tables, images |
+| **TXT, MD** | As is | |
+
+A URL is downloaded once into the cache folder (`_web`). `rtplz check <url>` downloads it again, so a changed page shows up as new content. Only `http` and `https` are fetched, up to 60 MB. Old `.doc`, `.ppt` and `.xls` files are not supported: save them as DOCX, PPTX or PDF first.
 
 ## What happens on a read
 
@@ -157,6 +174,8 @@ These are not fixed, and the tool does not hide them.
 7. **Tables cost tokens.** Table pages are read twice, once as prose and once in layout mode. One 39-page paper (arXiv 2607.12161) grew by about 60%. Use `--tables skip` to drop them. They are then listed as NOT READ.
 8. **A wrong row passes.** The number check tests that a number is in the source, not that it sits in the right row. Viewing the table page is the only mitigation.
 9. **A first read costs the full tokens of the paper.** The saving comes from `recall` afterwards.
-10. **Used by hand only on Linux, in Claude Code**, on two text PDFs from arXiv: 2608.22237 ("Read Less, Solve More") and 2607.12161 ("Token Reduction Is Not Cost Reduction"). Not used by hand on macOS, Windows, other agents, scanned files, non-English PDFs or right-to-left layouts.
+10. **Web pages are fetched as a plain browser request would.** Pages behind a login or paywall, and pages built by JavaScript, give little or no text. The tool refuses under 200 words. The fetch does not consult `robots.txt`: it reads only the one address you give it.
+11. **Documents have no page numbers.** Images inside DOCX, PPTX, ODT and EPUB are listed as NOT READ and cannot be viewed through this tool. Open the file to see them.
+12. **Used by hand only on Linux, in Claude Code**, on two text PDFs from arXiv: 2608.22237 ("Read Less, Solve More") and 2607.12161 ("Token Reduction Is Not Cost Reduction"). Not used by hand on macOS, Windows, other agents, scanned files, non-English PDFs or right-to-left layouts.
 
 More answers: [FAQ.md](FAQ.md). Tests: `python3 -m unittest discover -s tests -t .`. License: MIT.

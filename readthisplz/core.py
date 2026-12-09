@@ -14,9 +14,9 @@
   rtplz verify <outdir> [note.md ...]      exit 1 unless coverage 100% and every cited quote is verbatim
   rtplz vault <outdir> <vaultdir> [--keywords a,b,c]   build the Obsidian vault
 """
-import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys
+import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -43,6 +43,10 @@ between within without using use used et al fig figure table eq equation""".spli
 
 _FOLD = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "\u2212": "-", "\ufb01": "fi", "\ufb02": "fl", "\u00a0": " "})
 
+def ws(s: str) -> str:
+    """Collapse whitespace only. Document text keeps its curly quotes and dashes: that is what the author wrote."""
+    return re.sub(r"\s+", " ", s).strip()
+
 def norm(s):
     """Whitespace-collapse AND fold typography (curly quotes, dashes, ligatures) so a quote typed in ASCII still matches."""
     return re.sub(r"\s+", " ", s.translate(_FOLD)).strip()
@@ -61,6 +65,7 @@ def html_to_text(raw: str) -> tuple[str, str]:
 
 def load_text(p: pathlib.Path) -> str:
     if p.suffix.lower() in (".html", ".htm"): return html_to_text(rtext(p))[1]
+    if p.suffix.lower() in OFFICE: return doc_of(p)["text"]
     if p.suffix.lower() == ".pdf":
         r = run(["pdftotext"] + (["-layout"] if LAYOUT else []) + [str(p), "-"])
         if r.returncode: sys.exit(f"pdftotext failed: {r.stderr[:200]}")
@@ -106,7 +111,8 @@ def cmd_extract(a):
     out = pathlib.Path(a.outdir) if a.outdir else CACHE / sha_of(src)[:16]
     if (out / "ledger.json").exists() and not a.force:
         sys.exit(f"CACHED at {out}. Same bytes already extracted. Use recall, or --force to redo.")
-    if len(text.split()) < 200: sys.exit("REFUSE: under 200 words extracted. Scanned PDF? Run OCR first. Do not summarise.")
+    if len(text.split()) < 200:
+        sys.exit("REFUSE: under 200 words extracted. A scanned PDF needs OCR first. A web page built by JavaScript needs a saved, rendered copy. Do not summarise.")
     (out / "chunks").mkdir(parents=True, exist_ok=True)
     warn = []
     if "(cid:" in text: warn.append("font glyphs lost: '(cid:' found. Equations and symbols may be missing.")
@@ -119,6 +125,7 @@ def cmd_extract(a):
             warn.append(f"only {len(text.split())/int(m.group(1)):.0f} words/page over {m.group(1)} pages: text may be missing (images, scans, tables). Check before trusting coverage.")
     for w in warn: print("WARN", w)
     chunks = chunk(text); prose = len(chunks); els = []; tchunks = []
+    if src.suffix.lower() in OFFICE: els = doc_elements(src)
     if src.suffix.lower() == ".pdf":
         els = inventory(src)
         for w in sorted(INV_WARN): print("WARN", w)
@@ -131,7 +138,7 @@ def cmd_extract(a):
     allc = chunks + tchunks
     for cid, c in zip(ids, allc): wtext(out / "chunks" / f"{cid}.txt", c)
     wtext(out / "meta.json", json.dumps({"source": str(src.resolve()), "sha256": sha_of(src), "title": title_of(src, text),
-        "title_key": title_key(title_of(src, text)), "hints": hints(src, text)}, indent=1))
+        "title_key": title_key(title_of(src, text)), "url": url_of(src), "hints": hints(src, text)}, indent=1))
     print("work dir:", out)
     d = {"source": src.name, "sha256": hashlib.sha256(src.read_bytes()).hexdigest(), "words": sum(len(c.split()) for c in allc),
          "chunks": [{"id": i, "words": len(c.split()), "quote": "", "gist": ""} for i, c in zip(ids, allc)], "elements": els}
@@ -147,13 +154,176 @@ def cmd_extract(a):
 
 
 CACHE = pathlib.Path(os.environ.get("RR_CACHE", pathlib.Path.home() / ".claude" / "readthisplz-cache"))
-EXTS = {".pdf", ".txt", ".md", ".html", ".htm"}
+EXTS = {".pdf", ".txt", ".md", ".html", ".htm", ".docx", ".pptx", ".odt", ".epub", ".rtf"}
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
 SEARCH_ROOTS = ["~/Downloads", "~/Documents", "~/Desktop"]
 
+
+# ---------------------------------------------------------------- documents (stdlib only) and URLs
+OFFICE = {".docx", ".pptx", ".odt", ".epub", ".rtf"}
+ZIP_MEMBER_MAX = 40 * 1024 * 1024
+
+def _zread(z, name: str) -> bytes:
+    info = z.getinfo(name)
+    if info.file_size > ZIP_MEMBER_MAX: sys.exit(f"REFUSE: '{name}' inside the file is over {ZIP_MEMBER_MAX // 2**20} MB. Not opening it.")
+    return z.read(name)
+
+def _xml(data: bytes):
+    import xml.etree.ElementTree as ET
+    if b"<!ENTITY" in data or b"<!DOCTYPE" in data[:2000] and b"[" in data[:2000].split(b">")[0]:
+        sys.exit("REFUSE: the document's XML declares entities. That can be a decompression bomb. Not parsing it.")
+    return ET.fromstring(data)
+
+def _local(tag: str) -> str: return tag.rsplit("}", 1)[-1]
+
+def _wtext(p) -> str:
+    """Text of one Word paragraph, in document order: runs, tabs and line breaks."""
+    out = []
+    for e in p.iter():
+        t = _local(e.tag)
+        if t == "t": out.append(e.text or "")
+        elif t == "tab": out.append("\t")
+        elif t == "br": out.append("\n")
+    return "".join(out)
+
+def _docx(z):
+    root = _xml(_zread(z, "word/document.xml")); body = next(c for c in root if _local(c.tag) == "body")
+    def para(p): return ws(_wtext(p))
+    def block(e):
+        t = _local(e.tag)
+        if t == "p": return para(e)
+        if t == "tbl":
+            rows = []
+            for tr in e.iter():
+                if _local(tr.tag) == "tr":
+                    rows.append(" | ".join(ws(" ".join(para(p) for p in tc.iter() if _local(p.tag) == "p")) for tc in tr if _local(tc.tag) == "tc"))
+            return "[TABLE]\n" + "\n".join(rows) + "\n[/TABLE]"
+        return ""
+    parts = [x for x in (block(c) for c in body) if x]
+    if "word/footnotes.xml" in z.namelist():
+        fr = _xml(_zread(z, "word/footnotes.xml")); fn = [para(p) for p in fr.iter() if _local(p.tag) == "p"]
+        parts += ["[FOOTNOTES]"] + [x for x in fn if x]
+    imgs = [n for n in z.namelist() if n.startswith("word/media/")]
+    return "\n\n".join(parts), imgs, "docProps/core.xml"
+
+def _pptx(z):
+    slides = sorted((n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)), key=lambda n: int(re.search(r"(\d+)\.xml", n).group(1)))
+    parts = []
+    for n in slides:
+        root = _xml(_zread(z, n)); k = re.search(r"(\d+)\.xml", n).group(1)
+        paras = [ws("".join((t.text or "") for t in p.iter() if _local(t.tag) == "t")) for p in root.iter() if _local(p.tag) == "p"]
+        parts.append(f"Slide {k}:\n" + "\n".join(x for x in paras if x))
+        nn = f"ppt/notesSlides/notesSlide{k}.xml"
+        if nn in z.namelist():
+            nr = _xml(_zread(z, nn)); notes = [ws("".join((t.text or "") for t in p.iter() if _local(t.tag) == "t")) for p in nr.iter() if _local(p.tag) == "p"]
+            notes = [x for x in notes if x and not x.isdigit()]
+            if notes: parts.append(f"Slide {k} notes:\n" + "\n".join(notes))
+    return "\n\n".join(parts), [n for n in z.namelist() if n.startswith("ppt/media/")], "docProps/core.xml"
+
+def _odt(z):
+    root = _xml(_zread(z, "content.xml")); out = []
+    for e in root.iter():
+        t = _local(e.tag)
+        if t in ("p", "h"): out.append(ws("".join(x for x in _odt_text(e))))
+    return "\n\n".join(x for x in out if x), [n for n in z.namelist() if n.startswith("Pictures/")], "meta.xml"
+
+def _odt_text(e):
+    if e.text: yield e.text
+    for c in e:
+        t = _local(c.tag)
+        if t == "s": yield " "
+        elif t == "tab": yield "\t"
+        elif t == "line-break": yield "\n"
+        else: yield from _odt_text(c)
+        if c.tail: yield c.tail
+
+def _epub(z):
+    cont = _xml(_zread(z, "META-INF/container.xml")); opf_path = next(e.get("full-path") for e in cont.iter() if _local(e.tag) == "rootfile")
+    opf = _xml(_zread(z, opf_path)); base = opf_path.rsplit("/", 1)[0] + "/" if "/" in opf_path else ""
+    man = {e.get("id"): (e.get("href"), e.get("media-type", "")) for e in opf.iter() if _local(e.tag) == "item"}
+    order = [man[e.get("idref")] for e in opf.iter() if _local(e.tag) == "itemref" and e.get("idref") in man]
+    parts = []
+    for href, mt in order:
+        if "html" in mt or href.lower().endswith((".xhtml", ".html", ".htm")):
+            name = urllib.parse.unquote(base + href)
+            if name in z.namelist(): parts.append(html_to_text(_zread(z, name).decode("utf-8", "replace"))[1])
+    return "\n\n".join(x for x in parts if x.strip()), [base + h for h, mt in man.values() if mt.startswith("image/")], opf_path
+
+def _rtf(raw: str) -> str:
+    t = re.sub(r"\\'([0-9a-fA-F]{2})", lambda m: bytes([int(m.group(1), 16)]).decode("cp1252", "replace"), raw)
+    t = re.sub(r"\\u(-?\d+)\??", lambda m: chr(int(m.group(1)) % 65536), t)
+    t = re.sub(r"\{\\\*[^{}]*\}|\{\\(?:fonttbl|colortbl|stylesheet|info)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}", " ", t)
+    t = re.sub(r"\\(par|line|row)\b ?", "\n", t); t = re.sub(r"\\(tab|cell)\b ?", "\t", t)
+    t = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", t); t = re.sub(r"[{}]", "", t); t = re.sub(r"\\(.)", r"\1", t)
+    return "\n\n".join(ws(x) for x in re.split(r"\n+", t) if x.strip())
+
+def _meta(z, name: str) -> dict:
+    out = {}
+    if name and name in z.namelist():
+        try: root = _xml(_zread(z, name))
+        except SystemExit: return out
+        for e in root.iter():
+            k = _local(e.tag)
+            if k in ("title", "modified", "created", "revision", "date", "creation-date", "version") and (e.text or "").strip(): out[k] = e.text.strip()
+    return out
+
+def read_document(p: pathlib.Path) -> dict:
+    """{'text', 'title', 'images', 'meta'} for docx / pptx / odt / epub / rtf. Standard library only."""
+    import zipfile
+    sx = p.suffix.lower()
+    if sx == ".rtf": return {"text": _rtf(rtext(p)), "title": "", "images": [], "meta": {}}
+    try: z = zipfile.ZipFile(p)
+    except zipfile.BadZipFile: sys.exit(f"REFUSE: {p.name} is not a valid {sx[1:]} file (not a zip archive).")
+    with z:
+        try: text, imgs, mname = {".docx": _docx, ".pptx": _pptx, ".odt": _odt, ".epub": _epub}[sx](z)
+        except KeyError as e: sys.exit(f"REFUSE: {p.name} is missing a required part ({e}). Is it really a {sx[1:]}?")
+        meta = _meta(z, mname)
+    return {"text": text, "title": ws(meta.get("title", "")), "images": imgs, "meta": meta}
+
+_DOC_CACHE: dict = {}
+def doc_of(p: pathlib.Path) -> dict:
+    k = (str(p.resolve()), p.stat().st_mtime_ns)
+    if k not in _DOC_CACHE: _DOC_CACHE[k] = read_document(p)
+    return _DOC_CACHE[k]
+
+def doc_elements(p: pathlib.Path) -> list[dict]:
+    n = len(doc_of(p)["images"])
+    return [{"id": "F01", "kind": "figure", "label": f"Images x{n}", "page": 0, "no_render": True}] if n else []
+
+MIME_EXT = {"application/pdf": ".pdf", "text/html": ".html", "application/xhtml+xml": ".html", "text/plain": ".txt", "text/markdown": ".md",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+            "application/vnd.oasis.opendocument.text": ".odt", "application/epub+zip": ".epub", "application/rtf": ".rtf", "text/rtf": ".rtf"}
+URL_MAX = 60 * 1024 * 1024
+
+def is_url(s: str) -> bool: return bool(re.match(r"(?i)^[a-z][a-z0-9+.-]*://", s))
+
+def fetch_url(url: str) -> pathlib.Path:
+    """Download a web page or document into the cache and return the local file. http and https only."""
+    u = urllib.parse.urlparse(url)
+    if u.scheme.lower() not in ("http", "https") or not u.netloc: sys.exit(f"REFUSE: only http and https addresses are read, not '{u.scheme or url}'.")
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": f"readthisplz/{__version__} (reading a page for its user)"}), timeout=60) as r:
+            data = r.read(URL_MAX + 1); ctype = r.headers.get_content_type(); final = r.geturl()
+    except urllib.error.HTTPError as e: sys.exit(f"REFUSE: the server answered HTTP {e.code} for {url}")
+    except Exception as e: sys.exit(f"REFUSE: could not fetch {url} ({type(e).__name__})")
+    if len(data) > URL_MAX: sys.exit(f"REFUSE: {url} is over {URL_MAX // 2**20} MB.")
+    ext = MIME_EXT.get(ctype) or pathlib.PurePosixPath(urllib.parse.urlparse(final).path).suffix.lower()
+    if ext not in EXTS: sys.exit(f"REFUSE: content type '{ctype}' is not a readable document.")
+    d = CACHE / "_web"; d.mkdir(parents=True, exist_ok=True)
+    name = safe_name(pathlib.PurePosixPath(urllib.parse.urlparse(final).path).stem or u.netloc)[:60]
+    dest = d / f"{hashlib.sha256(data).hexdigest()[:12]}_{name}{ext}"
+    dest.write_bytes(data); wtext(dest.with_suffix(dest.suffix + ".url"), final)
+    return dest
+
+def url_of(p: pathlib.Path) -> str:
+    f = p.with_suffix(p.suffix + ".url")
+    return rtext(f).strip() if f.exists() else ""
+
 def find_file(arg: str) -> pathlib.Path:
     """'name', 'name.pdf' or a path. No extension needed. One match -> use it. Many -> refuse and list."""
+    if is_url(arg): return fetch_url(arg)
     p = pathlib.Path(arg).expanduser()
     if p.is_file(): return p
     for e in sorted(EXTS):
@@ -194,6 +364,7 @@ DATE = re.compile(r"\b(\d{4}[-_.]\d{2}[-_.]\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|
 IDS = re.compile(r"(?i)(arXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?|SSRN[^\n]{0,30}?\d{6,8}|10\.\d{4,9}/[^\s)\]]+)")
 
 def title_of(path: pathlib.Path, text: str) -> str:
+    if path.suffix.lower() in OFFICE and len(doc_of(path)["title"].split()) >= 2: return doc_of(path)["title"][:120]
     if path.suffix.lower() in (".html", ".htm"):
         t = html_to_text(rtext(path))[0]
         if len(t.split()) >= 2: return t[:120]
@@ -223,6 +394,12 @@ def hints(path: pathlib.Path, text: str) -> dict:
     if path.suffix.lower() in (".html", ".htm"):      # a labelled date ('Published Aug 1, 2025') beats any other date near the top
         lab = re.search(r"(?i)\b(published|posted|updated|date)\b\s*:?\s*(" + DATE.pattern.strip(r"\b") + ")", text[:1200])
         if lab: h["dates"] = [f"{lab.group(2)} ({lab.group(1).lower()}) [text-start]"]
+    if path.suffix.lower() in OFFICE:
+        for k, v in doc_of(path)["meta"].items():
+            if k in ("modified", "created", "revision", "date", "creation-date", "version"): h["dates" if "date" in k or k in ("modified", "created") else "versions"].append(f"{v} ({k}) [metadata]")
+    u = url_of(path)
+    if u:
+        h["ids"].append(f"{u} [url]"); h["versions"] += [f"{m} [url]" for m in dict.fromkeys(VER.findall(u.replace("_", " ")))]
     h["mtime"] = int(path.stat().st_mtime)
     return h
 
@@ -405,7 +582,7 @@ def render_pages(outdir, d, src: str):
     except ImportError: sys.exit("REFUSE: Pillow is needed to render page images. Run: pip install pillow")
     fdir = pathlib.Path(outdir) / "figures"; fdir.mkdir(exist_ok=True)
     d.setdefault("salt", secrets.token_hex(8)); d.setdefault("codes", {})
-    for pg in sorted({e["page"] for e in d["elements"]}):
+    for pg in sorted({e["page"] for e in d["elements"] if not e.get("no_render")}):
         base = fdir / f"p{pg:02d}"
         if (base.with_suffix(".png")).exists() and str(pg) in d["codes"]: continue
         run(["pdftoppm", "-r", "110", "-png", "-singlefile", "-f", str(pg), "-l", str(pg), src, str(base)])
@@ -419,6 +596,7 @@ def element_status(outdir, d, e) -> str:
         if c and c["quote"]: return "read (layout chunk " + c["id"] + ")" + (", viewed" if e.get("viewed") else "")
         return "NOT READ (table chunk " + (e.get("chunk") or "skipped by --tables skip") + ")"
     if e.get("viewed"): return "viewed"
+    if e.get("no_render"): return "NOT READ (embedded images are not rendered for this file type: open the file itself to see them)"
     img = pathlib.Path(outdir) / "figures" / f"p{e['page']:02d}.png"
     return f"NOT READ (image ready: {img}; view it, then run view)" if img.exists() else "NOT READ (not rendered; run render)"
 
@@ -460,6 +638,7 @@ def cmd_render(a):
 def cmd_view(a):
     d = load(a.outdir); e = next((x for x in d.get("elements", []) if x["id"].lower() == a.eid.lower()), None)
     if not e: sys.exit("REFUSE: no element " + a.eid + ". See: status")
+    if e.get("no_render"): sys.exit("REFUSE: images inside this file type are not rendered. Open the original file to look at them, and list them under 'Not read:'.")
     h = d.get("codes", {}).get(str(e["page"]))
     if not h: sys.exit("REFUSE: page not rendered. Run: render")
     if hashlib.sha256((d["salt"] + a.code.strip().lower()).encode()).hexdigest() != h:

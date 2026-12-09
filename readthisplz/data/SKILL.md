@@ -1,7 +1,7 @@
 ---
 name: readthisplz
 description: >
-  Read a whole paper or folder of papers for real, make notes and a keyword vault, and
+  Read a whole paper, web page (URL or saved), document (PDF, DOCX, PPTX, ODT, EPUB, RTF, TXT, MD) or folder of them for real, make notes and a keyword vault, and
   cache the extract so it is never re-read. Detects new vs already-read files by hash, and
   shows version evidence from file names, folders and the text. Scans for tables, diagrams/figures
   and equations, reads tables in layout mode, makes figures and equations viewable, and names
@@ -12,7 +12,7 @@ description: >
 
 # readthisplz  (short command: rtplz)
 
-Input: a file name (extension optional) or folder after `/readthisplz` or `/rtplz`. If none, ask in one line and stop.
+Input: a file name (extension optional), a folder, or an http(s) URL after `/readthisplz` or `/rtplz`. If none, ask in one line and stop.
 Tool: the shell command `rtplz` (installed with the package). If it is missing or fails, run `rtplz doctor`
 (or `python -m readthisplz doctor`) and follow what it prints.
 
@@ -20,7 +20,7 @@ Tool: the shell command `rtplz` (installed with the package). If it is missing o
 
 1. **Folder?** `rtplz scan <folder>`. It lists papers, groups same-title files, shows version evidence
    with where it was found. It does not pick the newest. You compare, then choose. Read only NEW or PARTIAL ones.
-2. **File?** `rtplz check <file>`. `CACHED-COMPLETE` means stop reading: use `rtplz recall <words>`.
+2. **File or URL?** `rtplz check <file>`. `CACHED-COMPLETE` means stop reading: use `rtplz recall <words>`.
    `NEW` or `SAME-TITLE, DIFFERENT BYTES` means read it. Tell the user which version you read and the evidence.
 3. **Read.** `rtplz extract <file>` (heed any WARN; add `--layout` only for tables). Then repeat `rtplz next <hash> -n 3`,
    read all 3 chunks, and mark them in one call: `rtplz mark-batch <hash> -` with a JSON list on stdin,
