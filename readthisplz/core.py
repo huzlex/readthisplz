@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""readthisplz: make 'I read it' a checkable fact. Standard library + Pillow (Pillow optional).
+
+  rtplz check <file>                       NEW / CACHED / other versions (by hash + title)
+  rtplz scan <folder>                      find papers, group versions, show what is new
+  rtplz extract <file> [outdir]            chunks + ledger (default: cache by hash)
+  rtplz recall <words...>                  search read chunks of all cached papers
+  rtplz list                               cached papers
+  rtplz mark <outdir> <cid> --quote Q --gist G   record proof of reading one chunk
+  rtplz next <outdir> [-n 3]               print the next unread chunk(s)
+  rtplz mark-batch <outdir> <json|->       mark several chunks, same checks each
+  rtplz render <outdir> / view <outdir> <id> --code C --gist G   figures and equations: see the page image
+  rtplz status <outdir>                    coverage report
+  rtplz verify <outdir> [note.md ...]      exit 1 unless coverage 100% and every cited quote is verbatim
+  rtplz vault <outdir> <vaultdir> [--keywords a,b,c]   build the Obsidian vault
+"""
+import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys
+
+__version__ = "0.1.0"
+for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
+    try: _s.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError): pass
+
+def run(cmd, **kw):
+    """subprocess with UTF-8 text and a friendly error when a poppler tool is missing."""
+    try: return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
+    except FileNotFoundError:
+        sys.exit(f"REFUSE: '{cmd[0]}' not found. Install poppler, then run: rtplz doctor")
+
+def rtext(p): return pathlib.Path(p).read_text(encoding="utf-8", errors="replace")
+def wtext(p, t): pathlib.Path(p).write_text(t, encoding="utf-8", newline="\n")
+
+def safe_name(s: str) -> str:
+    """A file name that is legal on Windows, macOS and Linux (no : ? * " < > | / \\)."""
+    return re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", s).strip(" .") or "untitled"
+
+CHUNK_WORDS = 900
+MIN_QUOTE_WORDS = 6
+STOP = set("""a an and are as at be been but by can could did do does for from had has have he her his how i if in into is it its
+may might more most no not of on or our she should so some such than that the their them then there these they this those to
+under up us was we were what when where which while who will with would you your also both each other only over same
+between within without using use used et al fig figure table eq equation""".split())
+
+_FOLD = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "\u2212": "-", "\ufb01": "fi", "\ufb02": "fl", "\u00a0": " "})
+
+def norm(s):
+    """Whitespace-collapse AND fold typography (curly quotes, dashes, ligatures) so a quote typed in ASCII still matches."""
+    return re.sub(r"\s+", " ", s.translate(_FOLD)).strip()
+
+LAYOUT = False        # set by extract --layout. Default is reading order: two-column PDFs stay contiguous.
+
+def load_text(p: pathlib.Path) -> str:
+    if p.suffix.lower() == ".pdf":
+        r = run(["pdftotext"] + (["-layout"] if LAYOUT else []) + [str(p), "-"])
+        if r.returncode: sys.exit(f"pdftotext failed: {r.stderr[:200]}")
+        return r.stdout
+    return rtext(p)
+
+def split_long(para: str) -> list[str]:
+    if len(para.split()) <= CHUNK_WORDS:
+        return [para]
+    lines, out, cur, n = para.split("\n"), [], [], 0
+    for ln in lines:
+        w = len(ln.split())
+        if cur and n + w > CHUNK_WORDS // 2:
+            out.append("\n".join(cur)); cur, n = [], 0
+        cur.append(ln); n += w
+    if cur: out.append("\n".join(cur))
+    final = []
+    for o in out:                                   # a single enormous line: cut by words
+        ws = o.split(" ")
+        final += [" ".join(ws[i:i + CHUNK_WORDS // 2]) for i in range(0, len(ws), CHUNK_WORDS // 2)] if len(ws) > CHUNK_WORDS else [o]
+    return final
+
+def chunk(text: str) -> list[str]:
+    paras = [q for x in re.split(r"\n\s*\n", text) if x.strip() for q in split_long(x)]
+    out, cur, n = [], [], 0
+    for para in paras:
+        w = len(para.split())
+        if cur and n + w > CHUNK_WORDS:
+            out.append("\n\n".join(cur)); cur, n = [], 0
+        cur.append(para); n += w
+    if cur: out.append("\n\n".join(cur))
+    return out
+
+def ledger_path(o): return pathlib.Path(o) / "ledger.json"
+def load(o): return json.loads(rtext(ledger_path(o)))
+def save(o, d): wtext(ledger_path(o), json.dumps(d, indent=1))
+def chunk_text(o, cid): return rtext(pathlib.Path(o) / "chunks" / f"{cid}.txt")
+
+def cmd_extract(a):
+    global LAYOUT
+    LAYOUT = a.layout
+    src = find_file(a.file); text = load_text(src)
+    out = pathlib.Path(a.outdir) if a.outdir else CACHE / sha_of(src)[:16]
+    if (out / "ledger.json").exists() and not a.force:
+        sys.exit(f"CACHED at {out}. Same bytes already extracted. Use recall, or --force to redo.")
+    if len(text.split()) < 200: sys.exit("REFUSE: under 200 words extracted. Scanned PDF? Run OCR first. Do not summarise.")
+    (out / "chunks").mkdir(parents=True, exist_ok=True)
+    warn = []
+    if "(cid:" in text: warn.append("font glyphs lost: '(cid:' found. Equations and symbols may be missing.")
+    if len(re.findall(r"[^\x00-\x7f]", text)) > 0.05 * len(text): warn.append("over 5% non-ASCII: check maths and ligatures.")
+    if re.search(r"[a-z]- [a-z]", text): warn.append("hyphen line-breaks present: quotes may need a space after '-'.")
+    if src.suffix.lower() == ".pdf":
+        info = run(["pdfinfo", str(src)]).stdout
+        m = re.search(r"Pages:\s+(\d+)", info)
+        if m and len(text.split()) / int(m.group(1)) < 150:
+            warn.append(f"only {len(text.split())/int(m.group(1)):.0f} words/page over {m.group(1)} pages: text may be missing (images, scans, tables). Check before trusting coverage.")
+    for w in warn: print("WARN", w)
+    chunks = chunk(text); prose = len(chunks); els = []; tchunks = []
+    if src.suffix.lower() == ".pdf":
+        els = inventory(src)
+        for w in sorted(INV_WARN): print("WARN", w)
+        have = {e["label"] for e in els}
+        loose = {("Table " if m.group(1) == "Table" else "Fig ") + m.group(2) for m in
+                 re.finditer(r"(?m)^(Table|Figure|Fig\.)\s*(\d+)\b", "\n".join(pdf_pages(src)))} - have
+        if loose: print("WARN possible captions not matched (name them under 'Not read:' if unseen): " + ", ".join(sorted(loose)[:15]))
+        if a.tables == "read": tchunks = table_chunks(src, els)
+    ids = [f"c{i:03d}" for i in range(1, prose + 1)] + [f"t{i:03d}" for i in range(1, len(tchunks) + 1)]
+    allc = chunks + tchunks
+    for cid, c in zip(ids, allc): wtext(out / "chunks" / f"{cid}.txt", c)
+    wtext(out / "meta.json", json.dumps({"source": str(src.resolve()), "sha256": sha_of(src), "title": title_of(src, text),
+        "title_key": title_key(title_of(src, text)), "hints": hints(src, text)}, indent=1))
+    print("work dir:", out)
+    d = {"source": src.name, "sha256": hashlib.sha256(src.read_bytes()).hexdigest(), "words": sum(len(c.split()) for c in allc),
+         "chunks": [{"id": i, "words": len(c.split()), "quote": "", "gist": ""} for i, c in zip(ids, allc)], "elements": els}
+    d["salt"] = secrets.token_hex(8)
+    for e in els:
+        e["anchors"] = [hashlib.sha256((d["salt"] + t).encode()).hexdigest()[:16] for t in e.pop("anchors_raw", [])]
+    save(out, d)
+    if a.visual and els: render_pages(out, d, str(src.resolve())); save(out, d)
+    print(f"{len(allc)} chunks ({prose} text + {len(tchunks)} table pages), {d['words']} words. Read chunks IN ORDER and mark each.")
+    print_elements(out, d)
+    if els and not a.visual and any(e["kind"] != "table" for e in els):
+        print("figures/equations: NOT READ until you run: render, open each image, then view. Notes must list them under 'Not read:'.")
+
+
+CACHE = pathlib.Path(os.environ.get("RR_CACHE", pathlib.Path.home() / ".claude" / "readthisplz-cache"))
+EXTS = {".pdf", ".txt", ".md", ".html", ".htm"}
+
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+SEARCH_ROOTS = ["~/Downloads", "~/Documents", "~/Desktop"]
+
+def find_file(arg: str) -> pathlib.Path:
+    """'name', 'name.pdf' or a path. No extension needed. One match -> use it. Many -> refuse and list."""
+    p = pathlib.Path(arg).expanduser()
+    if p.is_file(): return p
+    for e in sorted(EXTS):
+        if p.with_name(p.name + e).is_file(): return p.with_name(p.name + e)
+    want = p.name.lower(); stem = pathlib.Path(want).stem if pathlib.Path(want).suffix in EXTS else want
+    tiers = [[pathlib.Path.cwd()], [pathlib.Path(r).expanduser() for r in SEARCH_ROOTS]]   # nearest first
+    for roots in tiers:
+        exact, loose = [], []
+        for root in roots:
+            if not root.is_dir(): continue
+            base = len(root.parts)
+            for dp, dn, fn in os.walk(root):
+                dn[:] = [d for d in dn if d not in SKIP_DIRS and len(pathlib.Path(dp).parts) - base < 4
+                         and pathlib.Path(dp, d).resolve() != CACHE.resolve()]
+                for f in fn:
+                    fp = pathlib.Path(dp, f)
+                    if fp.suffix.lower() not in EXTS: continue
+                    if fp.stem.lower() == stem: exact.append(fp.resolve())
+                    elif stem in fp.stem.lower(): loose.append(fp.resolve())
+        hits = list(dict.fromkeys(exact)) or list(dict.fromkeys(loose))
+        if len(hits) == 1: return hits[0]
+        if hits: sys.exit(f"REFUSE: {len(hits)} files match '{arg}'. Ask the user which one:\n" + "\n".join(f"  {h}" for h in hits[:10]))
+    sys.exit(f"REFUSE: no file matching '{arg}' in the current folder, Downloads, Documents or Desktop. Give a path.")
+
+def sha_of(p: pathlib.Path) -> str: return hashlib.sha256(p.read_bytes()).hexdigest()
+
+def resolve(arg: str) -> str:
+    """A work dir path, or a hash prefix of a cache entry."""
+    p = pathlib.Path(arg)
+    if (p / "ledger.json").exists(): return str(p)
+    hits = [d for d in CACHE.glob(arg + "*") if (d / "ledger.json").exists()] if CACHE.is_dir() else []
+    if len(hits) == 1: return str(hits[0])
+    sys.exit(f"REFUSE: '{arg}' is not a work dir, and matches {len(hits)} cache entries")
+
+VER_TEXT = re.compile(r"(?i)\b(version\s+\d+(?:\.\d+)*|v\d+\.\d+(?:\.\d+)*|revised|supersed\w*|draft|preprint|working paper|manuscript)\b")
+VER = re.compile(r"(?i)\b(v\d+(?:\.\d+)*|version[ _-]?\d+(?:\.\d+)*|rev(?:ision)?[ _-]?\d+|draft|final|manuscript|preprint|revised|supersed\w*)\b")
+DATE = re.compile(r"\b(\d{4}[-_.]\d{2}[-_.]\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2},? \d{4}|\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{4})\b")
+IDS = re.compile(r"(?i)(arXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?|SSRN[^\n]{0,30}?\d{6,8}|10\.\d{4,9}/[^\s)\]]+)")
+
+def title_of(path: pathlib.Path, text: str) -> str:
+    if path.suffix.lower() == ".pdf":
+        t = re.search(r"Title:\s+(.+)", run(["pdfinfo", str(path)]).stdout)
+        if t and len(t.group(1).split()) >= 3: return norm(t.group(1))
+    for ln in text.splitlines()[:25]:
+        if len(ln.split()) >= 3 and not re.match(r"(?i)\s*(abstract|page|\d)", ln): return norm(ln)[:120]
+    return path.stem
+
+def title_key(t: str) -> str: return " ".join(re.findall(r"[a-z0-9]+", t.lower())[:8])
+
+def hints(path: pathlib.Path, text: str) -> dict:
+    """Version evidence, each with WHERE it was found. Evidence only; the reader decides."""
+    where = {"filename": path.stem, "folder": "/".join(path.resolve().parts[-3:-1]),
+             "text-start": text[:4000], "text-end": text[-2000:]}
+    h = {"versions": [], "dates": [], "ids": []}
+    for loc, src in where.items():
+        src = src.replace("_", " ")                            # \b does not split on '_', so 'w_v1.2' would be missed
+        rx = VER_TEXT if loc.startswith("text") else VER      # bare 'V3' in text means Uniswap V3, not a paper version
+        h["versions"] += [f"{m} [{loc}]" for m in dict.fromkeys(rx.findall(src))]
+        h["dates"] += [f"{m} [{loc}]" for m in dict.fromkeys(DATE.findall(src))]
+        if loc.startswith("text"): h["ids"] += [norm(m) + f" [{loc}]" for m in dict.fromkeys(IDS.findall(src))]
+    h["mtime"] = int(path.stat().st_mtime)
+    return h
+
+def entry_meta(d: pathlib.Path):
+    try: return json.loads(rtext(d / "meta.json")), json.loads(rtext(d / "ledger.json"))
+    except (OSError, ValueError): return None, None
+
+def coverage(led) -> tuple[int, int]: return sum(1 for c in led["chunks"] if c["quote"]), len(led["chunks"])
+
+def siblings(key: str, sha: str):
+    out = []
+    for d in CACHE.glob("*") if CACHE.is_dir() else []:
+        m, led = entry_meta(d)
+        if m and m["title_key"] == key and m["sha256"] != sha: out.append((d.name, m, led))
+    return out
+
+def describe(m: dict) -> str:
+    bits = (m["hints"]["versions"][:3] + m["hints"]["dates"][:2] + m["hints"]["ids"][:1]) or ["no version text found"]
+    return "; ".join(bits)
+
+def cmd_check(a):
+    f = find_file(a.file); sha = sha_of(f); text = load_text(f); t = title_of(f, text); key = title_key(t)
+    d = CACHE / sha[:16]; m, led = entry_meta(d)
+    print(f"title: {t}\nversion evidence: {describe({'hints': hints(f, text)})}")
+    if led:
+        c, n = coverage(led)
+        print(f"{'CACHED-COMPLETE' if c == n else 'CACHED-PARTIAL'} {c}/{n} chunks. Hash {sha[:16]} unchanged. " +
+              ("Use recall. Do not re-read." if c == n else "Resume with: next " + sha[:16]))
+    else:
+        print(f"NEW. Hash {sha[:16]} is not in the cache. Run: extract \"{f}\"")
+    for name, m2, led2 in siblings(key, sha):
+        c, n = coverage(led2)
+        print(f"SAME-TITLE, DIFFERENT BYTES: {name} ({m2['source']}) {c}/{n} read; evidence: {describe(m2)}")
+
+def cmd_scan(a):
+    root = pathlib.Path(a.folder); groups = collections.defaultdict(list)
+    files = [p for p in sorted(root.rglob("*")) if p.is_file() and p.suffix.lower() in EXTS and ".git" not in p.parts
+             and CACHE.resolve() not in p.resolve().parents]
+    for p in files[: a.max]:
+        text = load_text(p); sha = sha_of(p); t = title_of(p, text)
+        m, led = entry_meta(CACHE / sha[:16])
+        st = "NEW" if not led else ("CACHED" if coverage(led)[0] == coverage(led)[1] else "PARTIAL")
+        groups[title_key(t)].append((p, sha, t, st, hints(p, text)))
+    for key, items in groups.items():
+        print(f"\n# {items[0][2]}" + (f"   <-- {len(set(i[1] for i in items))} DIFFERENT VERSIONS" if len({i[1] for i in items}) > 1 else ""))
+        for p, sha, t, st, h in items:
+            print(f"  [{st:7}] {sha[:8]}  {p.relative_to(root)}  | {describe({'hints': h})}")
+    print(f"\n{len(files)} files, {len(groups)} papers, {sum(1 for g in groups.values() for i in g if i[3] == 'NEW')} new")
+    print("Newest is NOT guessed. Compare the version evidence above, then choose.")
+
+def cmd_list(a):
+    for d in sorted(CACHE.glob("*")) if CACHE.is_dir() else []:
+        m, led = entry_meta(d)
+        if m: c, n = coverage(led); print(f"{d.name}  {c}/{n}  {m['title'][:60]}  | {describe(m)}")
+
+def cmd_recall(a):
+    terms = [t.lower() for t in a.query]; res = []
+    for d in CACHE.glob("*") if CACHE.is_dir() else []:
+        m, led = entry_meta(d)
+        if not m: continue
+        for c in led["chunks"]:
+            if not c["quote"]: continue
+            body = (c["gist"] + " " + c["quote"] + " " + chunk_text(d, c["id"])).lower()
+            score = sum(body.count(t) for t in terms)
+            if all(t in body for t in terms): res.append((score, d.name, m, c))
+    for score, name, m, c in sorted(res, key=lambda r: -r[0])[: a.n]:
+        print(f"[{name} {c['id']}] {m['title'][:50]} | {describe(m)}\n  gist: {c['gist']}\n  quote: \"{c['quote']}\"")
+    if not res: print("NO MATCH in read chunks. Absence here is not absence in the paper: unread papers are not searched.")
+
+
+TAB_RX = re.compile(r"(?m)^Table\s+(\d+|[IVX]+)[.:]")
+FIG_RX = re.compile(r"(?m)^(?:Figure|Fig\.)\s*(\d+)[.:]")
+MATH_RX = re.compile(r"[∑∫√≤≥≠∈∂∇⇒∀∃∝α-ωΔΣΩ]|^\s*\(\d{1,2}\)\s*$|=.*\(\d{1,2}\)\s*$")
+
+MATH_ALNUM = re.compile("[\U0001D400-\U0001D7FF]")      # math italic letters PDFs use for variables
+
+def is_math_line(ln: str) -> bool:
+    """Display equations stand alone on a short line. Long prose lines with an inline symbol do not count."""
+    ln = ln.strip()
+    return 0 < len(ln) <= 70 and (bool(MATH_RX.search(ln)) or len(MATH_ALNUM.findall(ln)) >= 2)
+MATH_LINES_PER_PAGE = 3        # heuristic: a page with this many math-looking lines counts as an equation page
+
+def pdf_pages(path: pathlib.Path) -> list[str]:
+    return run(["pdftotext", str(path), "-"]).stdout.split("\f")
+
+INK_PCT = float(os.environ.get("RR_INK_PCT", "2.0"))   # % of a page's area that is ink NOT under text
+MATH_FONT = re.compile(r"(?i)(CMMI|CMSY|CMEX|MSAM|MSBM|txsys|txmi|math|STIX|Symbol|euex|rsfs|eufm)")
+
+def anchor_tok(t: str) -> str: return re.sub(r"[^a-z0-9.\-]", "", t.lower()).strip(".-")
+
+def layout_data(path: pathlib.Path) -> list[dict]:
+    """Per page: size, every word box, and ANCHORS = tokens from short, small-type lines (axis labels, chart values)."""
+    import html as _h
+    x = run(["pdftotext", "-bbox-layout", str(path), "-"]).stdout
+    out = []
+    for pg in re.split(r"<page ", x)[1:]:
+        w, h = map(float, re.search(r'width="([\d.]+)" height="([\d.]+)"', pg).groups()); words, lines = [], []
+        for ln in re.findall(r"<line [^>]*>(.*?)</line>", pg, re.S):
+            lw = [(float(a), float(b), float(c), float(d), _h.unescape(t)) for a, b, c, d, t in
+                  re.findall(r'<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)">(.*?)</word>', ln)]
+            words += lw; lines.append(lw)
+        med = sorted(q[3] - q[1] for q in words)[len(words) // 2] if words else 0
+        anchors = set()
+        for lw in lines:
+            if 0 < len(lw) <= 4 and all((q[3] - q[1]) < 0.9 * med for q in lw):
+                for q in lw:
+                    t = anchor_tok(q[4])
+                    if len(t) >= 2 and (any(ch.isdigit() for ch in t) or len(t) >= 4): anchors.add(t)
+        out.append({"w": w, "h": h, "words": words, "anchors": sorted(anchors)})
+    return out
+
+def ink_outside_text(path: pathlib.Path, pg: int, ld: dict, dpi: int = 50) -> float:
+    """Percent of the page body that is dark pixels not covered by any text box: drawings, charts, rules."""
+    import tempfile
+    try: from PIL import Image
+    except ImportError: return -1.0            # caller reports it; text extraction must not depend on Pillow
+    base = pathlib.Path(tempfile.mkdtemp()) / "p"
+    run(["pdftoppm", "-r", str(dpi), "-gray", "-png", "-singlefile", "-f", str(pg), "-l", str(pg), str(path), str(base)])
+    try: im = Image.open(str(base) + ".png").convert("L")
+    except OSError: return 0.0
+    W, H = im.size; sx, sy = W / ld["w"], H / ld["h"]; px = im.load(); mask = bytearray(W * H)
+    for x0, y0, x1, y1, _ in ld["words"]:
+        for yy in range(max(int(y0 * sy) - 1, 0), min(int(y1 * sy) + 2, H)):
+            for xx in range(max(int(x0 * sx) - 1, 0), min(int(x1 * sx) + 2, W)): mask[yy * W + xx] = 1
+    tot = dark = 0
+    for yy in range(int(0.06 * H), int(0.94 * H)):
+        for xx in range(int(0.06 * W), int(0.94 * W)):
+            tot += 1
+            if px[xx, yy] < 200 and not mask[yy * W + xx]: dark += 1
+    return 100.0 * dark / max(tot, 1)
+
+def page_has_math_font(path: pathlib.Path, pg: int) -> bool:
+    f = run(["pdffonts", "-f", str(pg), "-l", str(pg), str(path)]).stdout
+    return any(MATH_FONT.search(l.split()[0]) for l in f.splitlines()[2:] if l.split())
+
+INV_WARN: set = set()
+
+def inventory(path: pathlib.Path) -> list[dict]:
+    """Every table, figure, uncaptioned drawing and equation page. HEURISTICS: they can miss or over-flag."""
+    els, seen = [], set(); pages = pdf_pages(path); ld = layout_data(path)
+    for pg, text in enumerate(pages, 1):
+        if not text.strip() or pg > len(ld): continue
+        got_fig = False
+        for m in TAB_RX.finditer(text):
+            lab = f"Table {m.group(1)}"
+            if lab not in seen: seen.add(lab); els.append({"kind": "table", "label": lab, "page": pg})
+        for m in FIG_RX.finditer(text):
+            lab = f"Fig {m.group(1)}"
+            if lab not in seen: seen.add(lab); got_fig = True; els.append({"kind": "figure", "label": lab, "page": pg, "anchors_raw": ld[pg - 1]["anchors"]})
+        ink = ink_outside_text(path, pg, ld[pg - 1])
+        if ink < 0: INV_WARN.add("Pillow not installed: detection of uncaptioned drawings was SKIPPED (pip install pillow).")
+        if not got_fig and ink >= INK_PCT:
+            els.append({"kind": "figure", "label": f"Visual p{pg}", "page": pg, "uncaptioned": True, "anchors_raw": ld[pg - 1]["anchors"]})
+        math_lines = sum(1 for ln in text.splitlines() if is_math_line(ln))
+        eqnum = any(re.fullmatch(r"\(\d{1,2}\)", ln.strip()) for ln in text.splitlines())     # a lone "(4)" is an equation number
+        if math_lines >= MATH_LINES_PER_PAGE or eqnum or (math_lines >= 2 and page_has_math_font(path, pg)):
+            els.append({"kind": "equation", "label": f"Eq p{pg}", "page": pg})
+    pref = {"table": "T", "figure": "F", "equation": "E"}; n = collections.Counter()
+    for e in els: n[e["kind"]] += 1; e["id"] = f"{pref[e['kind']]}{n[e['kind']]:02d}"
+    return els
+
+NEEDS = {"figure": "an image-viewing tool (vision model)", "equation": "an image-viewing tool, or a math OCR tool",
+         "table": "an image-viewing tool (optional: confirms row/column alignment)"}
+
+def table_chunks(path: pathlib.Path, els: list[dict]) -> list[str]:
+    """One layout-mode chunk per page that holds a table caption. Reading-order text scrambles table cells."""
+    out = []
+    for pg in sorted({e["page"] for e in els if e["kind"] == "table"}):
+        t = run(["pdftotext", "-layout", "-f", str(pg), "-l", str(pg), str(path), "-"]).stdout
+        labs = ", ".join(e["label"] for e in els if e["kind"] == "table" and e["page"] == pg)
+        if len(t.split()) >= 20:
+            out.append(f"[TABLE PAGE {pg}: {labs}. Layout extraction keeps rows and columns aligned.]\n{t}")
+            for e in els:
+                if e["kind"] == "table" and e["page"] == pg: e["chunk"] = f"t{len(out):03d}"
+    return out
+
+def render_pages(outdir, d, src: str):
+    """PNG per figure/equation page with an unguessable code stamped on it. Reading the code proves the image was opened."""
+    try: from PIL import Image, ImageDraw, ImageFont
+    except ImportError: sys.exit("REFUSE: Pillow is needed to render page images. Run: pip install pillow")
+    fdir = pathlib.Path(outdir) / "figures"; fdir.mkdir(exist_ok=True)
+    d.setdefault("salt", secrets.token_hex(8)); d.setdefault("codes", {})
+    for pg in sorted({e["page"] for e in d["elements"]}):
+        base = fdir / f"p{pg:02d}"
+        if (base.with_suffix(".png")).exists() and str(pg) in d["codes"]: continue
+        run(["pdftoppm", "-r", "110", "-png", "-singlefile", "-f", str(pg), "-l", str(pg), src, str(base)])
+        code = secrets.token_hex(2); im = Image.open(base.with_suffix(".png")).convert("RGB"); dr = ImageDraw.Draw(im)
+        dr.rectangle([0, 0, im.width, 56], fill="white"); dr.text((12, 6), f"VIEW CODE: {code}", fill="black", font=ImageFont.load_default(size=40))
+        im.save(base.with_suffix(".png")); d["codes"][str(pg)] = hashlib.sha256((d["salt"] + code).encode()).hexdigest()
+
+def element_status(outdir, d, e) -> str:
+    if e["kind"] == "table":
+        c = next((c for c in d["chunks"] if c["id"] == e.get("chunk")), None)
+        if c and c["quote"]: return "read (layout chunk " + c["id"] + ")" + (", viewed" if e.get("viewed") else "")
+        return "NOT READ (table chunk " + (e.get("chunk") or "skipped by --tables skip") + ")"
+    if e.get("viewed"): return "viewed"
+    img = pathlib.Path(outdir) / "figures" / f"p{e['page']:02d}.png"
+    return f"NOT READ (image ready: {img}; view it, then run view)" if img.exists() else "NOT READ (not rendered; run render)"
+
+def unread(outdir, d): return [e for e in d.get("elements", []) if element_status(outdir, d, e).startswith("NOT READ")]
+
+def print_elements(outdir, d, limit=12):
+    els = d.get("elements", [])
+    if not els: return
+    k = collections.Counter(e["kind"] for e in els); u = unread(outdir, d); un = collections.Counter(e["kind"] for e in u)
+    print("elements: " + " | ".join(f"{kind}s {k[kind]} (NOT READ {un[kind]})" for kind in ("table", "figure", "equation") if k[kind]))
+    rows = [e for e in u if e["kind"] != "table" or "skipped" in element_status(outdir, d, e)]     # pending table chunks are just unread chunks
+    for e in rows[:limit]: print(f"  NOT READ {e['id']} {e['label']} p{e['page']}: {element_status(outdir, d, e)}")
+    if len(rows) > limit: print(f"  ... +{len(rows) - limit} more NOT READ (all of them must be named under 'Not read:' in the notes)")
+    if any(e["kind"] == "equation" for e in els): print("  note: equations lose symbols, signs and fractions in text. Treat equation text as UNVERIFIED until viewed.")
+
+def limits_text(outdir, d) -> str:
+    els = d.get("elements", []); u = unread(outdir, d); out = []
+    if not els: return ""
+    by = collections.defaultdict(list)
+    for e in u:
+        if e["kind"] == "table" and "skipped" not in element_status(outdir, d, e): continue     # pending chunk = just unread text, not a tool gap
+        by[NEEDS[e["kind"]]].append(e)
+    for need, es in by.items():
+        out.append(f"- {len(es)} item(s) need {need}: " + ", ".join(f"{e['label']} (p{e['page']})" for e in es[:25]) + (" ..." if len(es) > 25 else ""))
+    if any(e["kind"] == "equation" for e in els): out.append("- Equation text may have lost symbols, signs and fractions. Unverified until viewed.")
+    if any(e.get("uncaptioned") for e in els): out.append("- 'Visual pN' items are drawings found by ink detection, with no caption.")
+    if any(e["kind"] == "figure" and e.get("viewed") and not e.get("anchored") for e in els): out.append("- Some viewed figures were checked by the code only (no printed labels to quote).")
+    out.append("- Detection is by caption and heuristics. Uncaptioned, tiny or raster-only items can still be missed.")
+    return "## Limits of this read\n" + "\n".join(out) + "\n"
+
+def cmd_limits(a):
+    d = load(a.outdir); print(limits_text(a.outdir, d) or "No tables, figures or equations were inventoried (not a PDF, or none found).")
+
+def cmd_render(a):
+    d = load(a.outdir); m = json.loads(rtext(pathlib.Path(a.outdir) / "meta.json"))
+    render_pages(a.outdir, d, m["source"]); save(a.outdir, d)
+    print(f"rendered pages: {', '.join(sorted(str(p) for p in d.get('codes', {})))}. Open figures/pNN.png with an image viewer tool, read the VIEW CODE.")
+
+def cmd_view(a):
+    d = load(a.outdir); e = next((x for x in d.get("elements", []) if x["id"].lower() == a.eid.lower()), None)
+    if not e: sys.exit("REFUSE: no element " + a.eid + ". See: status")
+    h = d.get("codes", {}).get(str(e["page"]))
+    if not h: sys.exit("REFUSE: page not rendered. Run: render")
+    if hashlib.sha256((d["salt"] + a.code.strip().lower()).encode()).hexdigest() != h:
+        sys.exit("REFUSE: wrong code. Open the image and read the VIEW CODE printed at its top.")
+    if len(norm(a.gist).split()) < 8: sys.exit("REFUSE: gist under 8 words. Say what the figure/equation shows, with values.")
+    anchors = set(e.get("anchors", []))
+    if e["kind"] == "figure" and len(anchors) >= 2:
+        toks = {anchor_tok(t) for t in re.findall(r"[^\s,;()\[\]]+", norm(a.gist))}
+        hit = {t for t in toks if len(t) >= 2 and hashlib.sha256((d["salt"] + t).encode()).hexdigest()[:16] in anchors}
+        if len(hit) < 2:
+            sys.exit("REFUSE: the gist must quote at least 2 labels or values that are printed IN the figure (axis labels, numbers). Look at the image again.")
+        e["anchored"] = True
+    else:
+        e["anchored"] = False          # raster figure, equation or table: the code is the only proof
+    e["viewed"], e["gist"] = True, norm(a.gist); save(a.outdir, d); print(f"{e['id']} {e['label']} viewed" + ("" if e["anchored"] else " (code only: no printed labels to check)"))
+
+def tail_third(t: str) -> str:
+    w = norm(t).split(" ")
+    return " ".join(w[len(w) * 2 // 3:])
+
+def mark_one(outdir, d, cid, quote, gist):
+    """Return an error string, or None after recording. Caller saves."""
+    e = next((c for c in d["chunks"] if c["id"] == cid), None)
+    if not e: return f"no chunk {cid}"
+    i = d["chunks"].index(e)
+    prev = [c["id"] for c in d["chunks"][:i] if not c["quote"]]
+    if prev: return f"read in order. Unmarked earlier chunks: {', '.join(prev[:5])}"
+    q = norm(quote)
+    if any(c["quote"] == q for c in d["chunks"] if c is not e): return "this quote is already used for another chunk"
+    if len(q.split()) < MIN_QUOTE_WORDS: return f"quote under {MIN_QUOTE_WORDS} words"
+    if q not in tail_third(chunk_text(outdir, cid)):
+        return "quote is not verbatim from the LAST THIRD of the chunk. Read to the end, copy exactly."
+    if len(norm(gist).split()) < 5: return "gist under 5 words"
+    e["quote"], e["gist"] = q, norm(gist)
+    return None
+
+def cmd_mark(a):
+    d = load(a.outdir); err = mark_one(a.outdir, d, a.cid, a.quote, a.gist)
+    if err: sys.exit(f"REFUSE: {err}")
+    save(a.outdir, d); print(f"{a.cid} marked")
+
+def cmd_markbatch(a):
+    """JSON list of {id, quote, gist}. Same checks per entry, in order. Stops at the first refusal; earlier entries stay saved."""
+    raw = sys.stdin.read() if a.file == "-" else rtext(a.file)
+    try: items = json.loads(raw)
+    except ValueError as ex: sys.exit(f"REFUSE: bad JSON ({ex})")
+    d = load(a.outdir); ok = []
+    for it in items:
+        err = mark_one(a.outdir, d, it.get("id", ""), it.get("quote", ""), it.get("gist", ""))
+        if err:
+            save(a.outdir, d); sys.exit(f"REFUSE at {it.get('id')}: {err}. Saved: {', '.join(ok) or 'none'}")
+        ok.append(it["id"])
+    save(a.outdir, d); print("marked: " + ", ".join(ok))
+
+def cmd_next(a):
+    d = load(a.outdir); todo = [c for c in d["chunks"] if not c["quote"]][: max(a.n, 1)]
+    if not todo: print("ALL CHUNKS MARKED. Run verify."); return
+    for e in todo:
+        print(f"--- {e['id']} ({e['words']} words) ---"); print(chunk_text(a.outdir, e["id"])); print(f"--- END {e['id']} ---")
+    print("Now mark each shown chunk (mark, or mark-batch with a JSON list): a verbatim quote from each chunk's LAST THIRD.")
+
+def cmd_status(a):
+    d = load(a.outdir); done = [c for c in d["chunks"] if c["quote"]]
+    print(f"coverage {len(done)}/{len(d['chunks'])} chunks, {sum(c['words'] for c in done)}/{d['words']} words")
+    missing = [c["id"] for c in d["chunks"] if not c["quote"]]
+    if missing: print("missing:", ", ".join(missing))
+    print_elements(a.outdir, d)
+    lt = limits_text(a.outdir, d)
+    if lt and not missing: print(lt)
+    return not missing
+
+CITE = re.compile(r'>\s*"([^"]{20,})"\s*\(([ct]\d{3})\)')
+REF = re.compile(r"\(([ct]\d{3})\)")
+
+def cmd_verify(a):
+    ok = cmd_status(a); d = load(a.outdir); ids = {c["id"] for c in d["chunks"]}; bad = []
+    for n in a.notes:
+        t = rtext(n)
+        for q, cid in CITE.findall(t):
+            if cid not in ids or norm(q) not in norm(chunk_text(a.outdir, cid)): bad.append(f"{n}: quote not verbatim in {cid}: {q[:50]}")
+        for r in REF.findall(t):
+            if r not in ids: bad.append(f"{n}: cites missing chunk {r}")
+        un = unread(a.outdir, d)
+        if un:
+            m = re.search(r"(?is)not read:(.*)", t)
+            sect = m.group(1) if m else ""
+            for e in un:
+                if e["label"] not in sect: bad.append(f"{n}: notes must list unread {e['label']} (p{e['page']}) after a line 'Not read:'")
+    src = norm(" ".join(chunk_text(a.outdir, i) for i in sorted(ids))).replace(",", "")
+    for n in a.notes:
+        body = re.sub(r"\([ct]\d{3}\)|\[\[[^\]]*\]\]|\b[ct]\d{3}\b", " ", rtext(n)).replace(",", "")
+        for num in sorted(set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?%?(?![\w])", body))):
+            if len(num.rstrip("%").replace(".", "")) >= 2 and num.rstrip("%") not in src and num not in a.allow:
+                bad.append(f"{n}: number {num} is not in the source (derived? pass --allow {num})")
+    for b in bad: print("FAIL", b)
+    if not ok or bad: sys.exit(1)
+    print("VERIFIED: full coverage, every cited quote is verbatim")
+
+def keywords(texts: list[str], n=30):
+    cnt = collections.Counter()
+    for t in texts:
+        w = [x for x in re.findall(r"[a-z][a-z\-]{2,}", t.lower())]
+        cnt.update(x for x in w if x not in STOP)
+        cnt.update(f"{a} {b}" for a, b in zip(w, w[1:]) if a not in STOP and b not in STOP)
+    return [k for k, v in cnt.most_common(400) if v >= 3][:n]
+
+def cmd_vault(a):
+    if not cmd_status(a): sys.exit("REFUSE: vault only builds after full coverage")
+    d = load(a.outdir); texts = {c["id"]: chunk_text(a.outdir, c["id"]).lower() for c in d["chunks"]}
+    kws = [k.strip() for k in a.keywords.split(",")] if a.keywords else keywords(list(texts.values()))
+    v = pathlib.Path(a.vaultdir); (v / "Keywords").mkdir(parents=True, exist_ok=True); (v / "Papers").mkdir(exist_ok=True)
+    title = safe_name(pathlib.Path(d["source"]).stem)
+    for k in kws:
+        hits = [c for c in d["chunks"] if k.lower() in texts[c["id"]]]
+        body = "\n".join(f"- [[{title}#{c['id']}]] {c['gist']}" for c in hits)
+        wtext(v / "Keywords" / f"{safe_name(k)}.md", f"# {k}\n\nAppears in {len(hits)} of {len(d['chunks'])} chunks of [[{title}]].\n\n{body}\n")
+    secs = "\n".join(f"## {c['id']}\n{c['gist']}\n\n> \"{c['quote']}\" ({c['id']})\n" for c in d["chunks"])
+    wtext(v / "Papers" / f"{safe_name(title)}.md", f"---\nsource: {d['source']}\nsha256: {d['sha256']}\nwords: {d['words']}\n---\n# {title}\n\n{limits_text(a.outdir, d)}\n"
+        f"Keywords: {' '.join('[['+k+']]' for k in kws)}\n\n{secs}")
+    print(f"vault: {len(kws)} keyword notes + 1 paper note in {v}")
+
+OS_HINTS = {
+    "Darwin": "macOS:   brew install poppler",
+    "Windows": "Windows: scoop install poppler    (or: choco install poppler    or: conda install -c conda-forge poppler)\n         then open a NEW terminal so PATH updates",
+    "Linux": "Linux:   sudo apt install poppler-utils    (Fedora: sudo dnf install poppler-utils; Arch: sudo pacman -S poppler)",
+}
+
+def cmd_doctor(a):
+    need = {"pdftotext": "text extraction", "pdfinfo": "page counts and titles", "pdffonts": "equation detection", "pdftoppm": "page images"}
+    bad = False
+    ok = sys.version_info >= (3, 10); bad |= not ok
+    print(f"{'ok     ' if ok else 'MISSING'} Python {platform.python_version()} (need 3.10 or newer)")
+    missing = []
+    for tool, why in need.items():
+        path = shutil.which(tool); print(f"{'ok     ' if path else 'MISSING'} {tool:10} {why}" + (f"  [{path}]" if path else "")); 
+        if not path: missing.append(tool)
+    try:
+        import PIL; print(f"ok      Pillow {PIL.__version__}  (figure/equation page images, drawing detection)")
+    except ImportError:
+        print("missing Pillow     optional: pip install pillow  (without it: no --visual, no drawing detection)")
+    if missing:
+        bad = True; print("\nInstall poppler:\n  " + OS_HINTS.get(platform.system(), "see https://poppler.freedesktop.org").replace("\n", "\n  "))
+    print("\nAll required parts found. Next: rtplz install" if not bad else "\nFix the MISSING items, then run: rtplz doctor")
+    sys.exit(1 if bad else 0)
+
+def cmd_install(a):
+    data = pathlib.Path(__file__).parent / "data"
+    if a.to:
+        dest = pathlib.Path(a.to).expanduser() / "readthisplz"; dest.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(data / "SKILL.md", dest / "SKILL.md"); print(f"skill file written: {dest / 'SKILL.md'}")
+    else:
+        home = pathlib.Path.home() / ".claude"; sk = home / "skills" / "readthisplz"; cm = home / "commands"
+        sk.mkdir(parents=True, exist_ok=True); cm.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(data / "SKILL.md", sk / "SKILL.md"); shutil.copyfile(data / "rtplz.md", cm / "rtplz.md")
+        print(f"installed for Claude Code:\n  {sk / 'SKILL.md'}\n  {cm / 'rtplz.md'}\nStart a new Claude Code session. Then type: /rtplz <file>")
+    print("Any agent with a shell can also use the command directly: rtplz --help")
+
+def main():
+    p = argparse.ArgumentParser(prog="rtplz", description="Make an agent really read a whole paper. https://github.com/huzlex/readthisplz")
+    p.add_argument("--version", action="version", version=f"rtplz {__version__}")
+    s = p.add_subparsers(dest="cmd", required=True)
+    x = s.add_parser("doctor", help="check Python, poppler and Pillow; print install steps"); x.set_defaults(f=cmd_doctor)
+    x = s.add_parser("install", help="install the skill and /rtplz command for Claude Code"); x.add_argument("--to", help="only write SKILL.md into <dir>/readthisplz/ (other agents)"); x.set_defaults(f=cmd_install)
+    x = s.add_parser("extract"); x.add_argument("file"); x.add_argument("outdir", nargs="?"); x.add_argument("--force", action="store_true"); x.add_argument("--layout", action="store_true", help="whole document in layout mode"); x.add_argument("--tables", choices=["read", "skip"], default="read"); x.add_argument("--visual", action="store_true", help="render figure/equation pages to PNG with a view code"); x.set_defaults(f=cmd_extract)
+    x = s.add_parser("limits"); x.add_argument("outdir"); x.set_defaults(f=cmd_limits)
+    x = s.add_parser("render"); x.add_argument("outdir"); x.set_defaults(f=cmd_render)
+    x = s.add_parser("view"); x.add_argument("outdir"); x.add_argument("eid"); x.add_argument("--code", required=True); x.add_argument("--gist", required=True); x.set_defaults(f=cmd_view)
+    x = s.add_parser("check"); x.add_argument("file"); x.set_defaults(f=cmd_check)
+    x = s.add_parser("scan"); x.add_argument("folder"); x.add_argument("--max", type=int, default=200); x.set_defaults(f=cmd_scan)
+    x = s.add_parser("list"); x.set_defaults(f=cmd_list)
+    x = s.add_parser("recall"); x.add_argument("query", nargs="+"); x.add_argument("-n", type=int, default=5); x.set_defaults(f=cmd_recall)
+    x = s.add_parser("mark"); x.add_argument("outdir"); x.add_argument("cid"); x.add_argument("--quote", required=True); x.add_argument("--gist", required=True); x.set_defaults(f=cmd_mark)
+    x = s.add_parser("next"); x.add_argument("outdir"); x.add_argument("-n", type=int, default=1); x.set_defaults(f=cmd_next)
+    x = s.add_parser("mark-batch"); x.add_argument("outdir"); x.add_argument("file", help="JSON file or - for stdin"); x.set_defaults(f=cmd_markbatch)
+    x = s.add_parser("status"); x.add_argument("outdir"); x.set_defaults(f=lambda a: sys.exit(0 if cmd_status(a) else 1))
+    x = s.add_parser("verify"); x.add_argument("outdir"); x.add_argument("notes", nargs="*"); x.add_argument("--allow", action="append", default=[]); x.set_defaults(f=cmd_verify)
+    x = s.add_parser("vault"); x.add_argument("outdir"); x.add_argument("vaultdir"); x.add_argument("--keywords"); x.set_defaults(f=cmd_vault)
+    a = p.parse_args()
+    if a.cmd not in ("extract", "check", "scan", "list", "recall", "doctor", "install"): a.outdir = resolve(a.outdir)
+    a.f(a)
+
+if __name__ == "__main__": main()

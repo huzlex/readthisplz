@@ -1,0 +1,158 @@
+# readthisplz
+
+A skill that makes an AI agent actually read a whole paper, then keeps what it learned so it never has to read it twice.
+
+Short command: **`/rtplz`**. Full name: `/readthisplz`. Terminal command: `rtplz`.
+
+## Download and install
+
+Four steps. Pick your system for step 1.
+
+**1. Install poppler** (the PDF tools this uses)
+
+| System | Command |
+| --- | --- |
+| macOS | `brew install poppler` |
+| Windows (PowerShell) | `scoop install poppler`  or  `choco install poppler`  or  `conda install -c conda-forge poppler`. Then open a **new** terminal. |
+| Ubuntu / Debian | `sudo apt install poppler-utils` |
+| Fedora | `sudo dnf install poppler-utils` |
+| Arch | `sudo pacman -S poppler` |
+
+You also need Python 3.10 or newer ([python.org](https://www.python.org/downloads/), `brew install python`, or `sudo apt install python3-pip`).
+
+**2. Install readthisplz**
+
+```sh
+pipx install git+https://github.com/huzlex/readthisplz      # best: puts `rtplz` on your PATH
+# or
+pip install git+https://github.com/huzlex/readthisplz
+```
+
+On Windows, use `py -m pip install git+https://github.com/huzlex/readthisplz`. If `rtplz` is then "not found", run it as `py -m readthisplz` or add Python's `Scripts` folder to PATH.
+
+*No git or pip URL?* On the GitHub page click **Code, Download ZIP**. Unzip it. Open a terminal in that folder and run `pip install .`.
+
+**3. Check it works**
+
+```sh
+rtplz doctor
+```
+
+It lists what is found and what is missing, and prints the exact install command for your system.
+
+**4. Add it to your agent**
+
+```sh
+rtplz install                          # Claude Code: adds /readthisplz and /rtplz
+rtplz install --to ~/my-agent/skills   # another agent: writes only SKILL.md into <dir>/readthisplz/
+```
+
+Start a new agent session. Then type `/rtplz <file>`. Any agent with a shell can also run `rtplz --help` and use the commands directly.
+
+**Update:** run the step 2 command again with `pip install -U ...`.
+**Remove:** `pip uninstall readthisplz`. Then delete `~/.claude/skills/readthisplz`, `~/.claude/commands/rtplz.md` and, if you want the saved reads gone, `~/.claude/readthisplz-cache`.
+
+**Platform status**
+
+| System | Status |
+| --- | --- |
+| Linux | Tested by hand. 47 tests pass. |
+| macOS | Written to work. Not yet verified. |
+| Windows | Written to work (UTF-8 files, safe file names, no shell scripts). Not yet verified. |
+
+Automated tests for all three run on GitHub Actions on every push, for Python 3.10 and 3.12. Check the Actions tab. Treat macOS and Windows as unverified until it is green. If something fails, open an issue and paste the output of `rtplz doctor`.
+
+## Quick start
+
+```text
+/rtplz 2607.12161        # a bare name works: no extension, no path
+/rtplz ~/papers          # a folder: finds every paper, shows which are new
+```
+
+A bare name searches the current folder first, then Downloads, Documents and Desktop.
+If several files match, it lists them and asks. It never guesses.
+
+## What happens on a read
+
+1. **Check.** The file is hashed. Already read? You get the saved notes and no re-read.
+2. **Extract.** The text is split into chunks of about 900 words. Warnings appear if the PDF text is damaged.
+2b. **Inventory.** For PDFs it lists every table, figure and equation page. Each table page becomes an extra layout-mode chunk you must read. Figures and equation pages stay NOT READ until viewed.
+3. **Read.** The agent gets one chunk at a time. For each chunk it must submit a verbatim quote of 6+ words
+   from the last third, plus a one-sentence gist. Skipped chunks, invented quotes and reused quotes are refused.
+4. **Notes.** Every claim cites a chunk, like `(c012)`. `verify` fails fake quotes and numbers that are not in the source.
+5. **Vault.** An Obsidian vault is written: one note per paper, one note per keyword, linked to the chunks.
+6. **Cache.** Everything is saved by file hash. Ask about the paper later with `recall`.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `rtplz doctor` | Checks Python, poppler and Pillow. Prints the install command for your system. |
+| `rtplz install [--to dir]` | Installs the skill and the `/rtplz` command. |
+| `rtplz check <file>` | NEW, CACHED-COMPLETE, or CACHED-PARTIAL. Also lists same-title files with different bytes. |
+| `rtplz scan <folder>` | Finds papers, groups same-title files, shows version evidence and what is new. |
+| `rtplz extract <file>` | Chunks the text and starts a read. Saved under the file hash. |
+| `rtplz next <hash> [-n 3]` | Prints the first unread chunk, or the first N. |
+| `rtplz mark <hash> <cid> --quote Q --gist G` | Records proof that the chunk was read. |
+| `rtplz mark-batch <hash> <json\|->` | Marks several chunks in one call. Same checks on each entry, in order. Stops at the first refusal. |
+| `rtplz render <hash>` | Renders figure and equation pages to PNG, with a random VIEW CODE stamped on each. |
+| `rtplz view <hash> <id> --code C --gist G` | Records that a figure or equation page was viewed. The code proves the image was opened. |
+| `rtplz limits <hash>` | Lists everything that needs an extra tool (image viewer, math OCR) and the known limits of this read. |
+| `rtplz status <hash>` | Coverage: chunks and words read. |
+| `rtplz verify <hash> notes.md` | Fails on a gap, a fake quote, or a number not in the source. |
+| `rtplz vault <hash> <dir> --keywords a,b,c` | Builds the Obsidian vault. Only after 100% coverage. |
+| `rtplz recall <words...>` | Searches every chunk already read, across all papers. |
+| `rtplz list` | Shows what is cached. |
+
+`<hash>` can be the first few characters of the hash that `extract` prints.
+
+## Tables, figures and equations
+
+- **Tables:** reading-order text scrambles table cells into one value per line. So each page with a table caption is also extracted in layout mode as a `tNNN` chunk. It costs extra tokens (paper 2 grew by about 60%). Use `extract --tables skip` to drop it. The tables are then listed as NOT READ.
+- **Figures:** text extraction sees only the caption. Run `extract --visual`, open each page image, read the code at its top, then `view`. This needs an agent that can look at images. Drawings with no caption are found by ink detection and listed as `Visual pN`.
+- **Equations:** text extraction flattens them. Fractions, roots, signs and subscripts can be lost. Equation pages are detected by a heuristic, listed, and treated as unverified until viewed.
+- **Notes must say what was not read.** `verify` fails unless the notes have a `Not read:` section naming every element still NOT READ.
+
+## Versions
+
+`check` and `scan` show version evidence and where they found it: file name, folder name, the start of the text, or the end.
+Example: `2 March 2026 [text-start]`. The tool does not pick the newest version. You compare the evidence and choose.
+
+## Where things are saved
+
+- Cache: `~/.claude/readthisplz-cache/<hash>/`. Change it with the `RR_CACHE` environment variable.
+- The cache never goes into a git repo. Do not copy it into one.
+
+## What you are getting
+
+**Checked by the script (the agent cannot fake these)**
+- Every text chunk was seen to its end: a verbatim quote from the last third, in order, never reused.
+- Every quote and number in the notes exists in the source.
+- Every table, figure and equation page found is accounted for: read, viewed, or named under `Not read:`.
+- A figure counts as viewed only with the VIEW CODE printed on its page image. Where the figure has printed labels, the gist must also quote at least 2 of them.
+
+**Found and reported to you, but it needs an extra tool.** `rtplz limits <hash>` prints this list. The vault note includes it.
+
+| Item | Needs | Why |
+| --- | --- | --- |
+| Figures, charts, diagrams | An image-viewing tool (vision model) | Text extraction sees only the caption and any text labels. |
+| Equation pages | An image-viewing tool, or a math OCR tool | Extraction flattens fractions, roots, signs and subscripts. |
+| Uncaptioned drawings (`Visual pN`) | An image-viewing tool | Found by ink outside text. No caption exists. |
+| Tables | Optional: an image-viewing tool | Layout mode keeps rows and columns aligned. Wide or rotated tables can still break. |
+
+## Constraints
+
+These are not fixed, and the tool does not hide them.
+
+1. **Seen is not understood.** The checks prove the agent saw the text, the page image and the printed labels. They cannot prove understanding.
+2. **No vision means no figures.** An agent without image input cannot view a figure. The item stays NOT READ, and the notes must say so.
+3. **Raster figures cannot be checked by labels.** A figure with no printed text is accepted on the code alone. In one test paper (arXiv 2607.12161), 8 of 11 figures had no printed labels.
+4. **Equations stay unverified until viewed.** Even viewed, a model can misread an equation. Cross-check against the surrounding text.
+5. **Detection is heuristic.** It uses captions, a 2% ink threshold (`RR_INK_PCT`), math fonts and short math lines. It can miss an uncaptioned or tiny item. It can flag a page that holds no equation. On two test papers the ink detector found no uncaptioned drawing, so its recall is unproven.
+6. **Scanned PDFs are refused.** Under 200 words extracted means the pages are images. OCR is not built in. Run OCR first.
+7. **Tables cost tokens.** Table pages are read twice, once as prose and once in layout mode. One 39-page paper (arXiv 2607.12161) grew by about 60%. Use `--tables skip` to drop them. They are then listed as NOT READ.
+8. **A wrong row passes.** The number check tests that a number is in the source, not that it sits in the right row. Viewing the table page is the only mitigation.
+9. **A first read costs the full tokens of the paper.** The saving comes from `recall` afterwards.
+10. **Tested by hand only on Linux, in Claude Code**, on two text PDFs from arXiv: 2608.22237 ("Read Less, Solve More") and 2607.12161 ("Token Reduction Is Not Cost Reduction"). Not tested by hand on macOS, Windows, other agents, scanned files, non-English PDFs or right-to-left layouts.
+
+More answers: [FAQ.md](FAQ.md). Tests: `python3 -m unittest discover -s tests -t .`. License: MIT.

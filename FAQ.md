@@ -1,0 +1,88 @@
+# FAQ
+
+**Why not just ask the agent to read the paper?**
+An agent can load a whole PDF and still skim it. It reads the abstract and results, greps the rest, and writes
+as if it read everything. Nothing checks it. This skill adds a script that refuses to continue until each chunk has proof of reading.
+
+**What counts as proof?**
+A verbatim quote of 6+ words taken from the last third of the chunk, plus a one-sentence gist. To copy the quote, the agent must have seen the end of the chunk.
+The script refuses a quote that is not in the chunk, is from the first two thirds, or was used for another chunk.
+
+**Can the agent cheat?**
+It can copy a tail quote without understanding the chunk. The check proves it saw the text. It does not prove understanding.
+The number check and the citation rule make a careless summary harder, not impossible.
+
+**Does it work with every model?**
+It is plain Python and a text file. Any agent that can read a skill file and run shell commands can use it. I tested it only in Claude Code.
+A weaker model may hit more refusals. The refusals are the point.
+
+**Does it cost more tokens?**
+Yes, on the first read. The whole paper goes into context, plus a small `mark` call per chunk. After that, `recall` answers from the saved extract with no re-read.
+
+**How does it know a file is new or changed?**
+It hashes the bytes (SHA-256). Same bytes means the same paper, even renamed or moved. Different bytes means a new entry, and the old one stays.
+
+**A paper has a new version. What happens?**
+The new file has a new hash, so it is read in full. `check` lists the older same-title entry so you can compare. It shows version evidence from the file name, folder and text.
+It never decides which is newest.
+
+**What if the file name is the only thing I remember?**
+Type the name without the extension. It searches the current folder, then Downloads, Documents and Desktop. Several matches are listed. You pick.
+
+**What does `recall` return?**
+The gist, the verbatim quote, the chunk id, and the paper title with version evidence. Use it for questions about papers you already read.
+
+**Why did `recall` find nothing?**
+It searches chunks that were read and marked. An unread paper is not searched. No match is not proof the paper lacks the topic.
+
+**What is a WARN at extract time?**
+The PDF text looks damaged: lost font glyphs, few words per page, or hyphen breaks. Equations and tables are the usual victims.
+Do not present damaged text as read. Say so in the notes.
+
+**It refused my scanned PDF.**
+Under 200 words came out, so the PDF is images. Run OCR first, then extract the OCR text.
+
+**Where is my data saved?**
+In `~/.claude/readthisplz-cache/`. The skill sends nothing over the network.
+
+**Can I use it without Claude Code?**
+Yes. `rtplz` is a normal command line program. Any agent or person with a shell can run the steps. Use `rtplz install --to <dir>` to drop the skill file into another agent's skills folder. I only tested Claude Code.
+
+**Does it work on Windows and macOS?**
+It is written to. It uses no shell scripts, reads and writes UTF-8, and makes safe file names. I tested it by hand only on Linux. GitHub Actions runs the tests on all three systems. Treat the other two as unverified until the Actions tab is green.
+
+**`rtplz` says command not found.**
+Run `python -m readthisplz doctor` (Windows: `py -m readthisplz doctor`). If that works, add Python's scripts folder to PATH, or install with `pipx`.
+
+**`rtplz doctor` says poppler is MISSING.**
+Install it with the command that doctor prints for your system, then open a new terminal.
+
+**How do I change the keywords in the vault?**
+Pass `--keywords a,b,c` to `vault`. Without it, the script takes the most frequent terms. Choose 15 to 30 terms after reading.
+
+**How do I remove a paper from the cache?**
+Delete its folder in `~/.claude/readthisplz-cache/`. `rtplz list` shows the hashes.
+
+**Does it handle tables?**
+Partly. Reading-order text scrambles table cells. So each page with a table caption is also extracted in layout mode, as an extra chunk you must read and mark.
+Alignment is better, but wide or rotated tables can still break. The number check cannot tell if a value sits in the wrong row.
+
+**Does it handle diagrams and charts?**
+Not from text. Text extraction sees the caption and any text labels. Run `extract --visual` and an agent with vision must open each page image and report what it shows.
+The VIEW CODE stamped on the image proves the image was opened. Where the figure has printed labels, the gist must also quote 2 of them. Without vision, the figure stays NOT READ and the notes must say so. `limits` tells you which items need an image-viewing tool.
+
+**Does it handle mathematical equations?**
+Weakly. Text extraction flattens display equations. Fractions, roots, superscripts and signs can be lost or reordered. Simple inline maths in sentences usually survives.
+A model can read a rendered equation image much better than the extracted text, but it can still make errors. Equation pages are treated as unverified until viewed. Cross-check against the surrounding text.
+
+**Why does verify demand a "Not read:" section?**
+So a report can never say "fully read" while charts or tables went unseen. Every element still NOT READ must be named.
+
+**Will it find every table and figure?**
+No. It finds them by caption and by a math-line heuristic. An uncaptioned figure can be missed. It prints a WARN for captions it could not match.
+
+**What are the limits of this tool?**
+See "What you are getting" and "Constraints" in the README. In short: it proves the text, page images and printed labels were seen, never that they were understood. It cannot read figures without a vision model. It cannot OCR scans. Its detection of figures and equations is heuristic.
+
+**What does `limits` print?**
+Every figure, equation page, uncaptioned drawing and skipped table, grouped by the extra tool each needs. It is meant to be pasted into your report so the reader knows what was not read.
