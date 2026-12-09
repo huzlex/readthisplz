@@ -10,7 +10,10 @@ STOP = set("this that with from have were which their there these those been als
 def rt(env, *a, inp=None):
     return subprocess.run([sys.executable, "-m", "readthisplz", *a], input=inp, capture_output=True, text=True, env=env, cwd=str(ROOT))
 
+DF: dict = {}
+
 def one(path, cache):
+    DF.clear()
     env = {**os.environ, "PYTHONPATH": str(ROOT), "RR_CACHE": str(cache)}; row = {"file": path.name[-60:]}
     t0 = time.time(); out = rt(env, "read", str(path)).stdout
     m = re.search(r"work dir: \S*/([0-9a-f]{16})", out); row["read_s"] = round(time.time() - t0, 1)
@@ -19,17 +22,25 @@ def one(path, cache):
     for _ in range(40):
         chunks = re.findall(r"--- ([a-z]\d{3}) \(\d+ words\) ---\n(.*?)\n--- END", out, re.S)
         if not chunks: break
+        for _, t in chunks:
+            for x in set(re.findall(r"[a-z]{4,}", t.lower())): DF[x] = DF.get(x, 0) + 1
         items = []
         for cid, t in chunks:
             w = t.split(); n = len(w); quote = " ".join(w[-12:-4]) if n >= 20 else " ".join(w[-8:])
-            terms = [x for x in dict.fromkeys(re.findall(r"[A-Za-z]{5,}", t[: len(t) * 2 // 3])) if x.lower() not in STOP][:7]
-            items.append({"id": cid, "quote": quote, "gist": "Covers " + " ".join(terms)})
+            if len(re.sub(r"\W", "", quote)) < 16: quote = " ".join(w[-16:])
+            t = re.sub(r"(?m)^\[(?:FIGURE TEXT|EQUATION TEXT|TABLE)[^\]]*\]\s*$", "", t)          # the tool ignores its own header words, so do not use them
+            body = t[: max(len(t) * 2 // 3, 1)]; qs = set(re.findall(r"[a-z]{4,}", quote.lower()))
+            words = [x for x in dict.fromkeys(re.findall(r"[A-Za-z]{4,}", body)) if x.lower() not in STOP and x.lower() not in qs]
+            rare = sorted(words, key=lambda x: DF.get(x.lower(), 0))[:9]
+            if len(rare) < 4: rare += list(dict.fromkeys(re.findall(r"\d+(?:\.\d+)?", body)))[:8]                  # a chart of numbers: the gist cites its numbers                  # terms found in few chunks pass the common-term filter
+            items.append({"id": cid, "quote": quote, "gist": f"{cid} covers " + " ".join(rare)})
         r = rt(env, "mark-batch", h, "-", inp=json.dumps(items))
         row["refused"] = row.get("refused", 0) + (1 if "REFUSE" in r.stderr else 0); out = rt(env, "read", str(path)).stdout
     st = rt(env, "status", h).stdout; row["coverage"] = (re.search(r"coverage (\S+ chunks)", st) or [None, "?"])[1]
     notes = pathlib.Path(tempfile.mkdtemp()) / "n.md"; items = re.findall(r"NOT READ (\S+) ([^:]+):", st)
+    more = re.search(r"more NOT READ: (.*?)\. Name every", st); extra = [x.strip() for x in more.group(1).split(",")] if more else []
     fl = rt(env, "facts", h, "--line").stdout.strip()
-    notes.write_text(fl + "\nA claim (c001).\n\nNot read: " + ", ".join(["Reference list"] + [f"{i} {lbl}" for i, lbl in items] + [lbl for _, lbl in items]) + "\n")
+    notes.write_text(fl + "\nA claim (c001).\n\nNot read: " + ", ".join(["Reference list"] + [f"{i} {lbl}" for i, lbl in items] + [lbl for _, lbl in items] + extra) + "\n")
     t1 = time.time(); v = rt(env, "verify", h, str(notes), "--source", str(path)); row["verify_s"] = round(time.time() - t1, 1)
     alarms = [l for l in v.stdout.splitlines() if re.search(r"fresh extraction|differ|cache was|ledger was|outside the system|is a link|changed after", l)]
     row["verify"] = "PASS" if v.returncode == 0 else "FAIL"; row["false_alarms"] = alarms[:2]; row["other_fail"] = [l[:90] for l in v.stdout.splitlines() if l.startswith("FAIL") and l not in alarms][:2]

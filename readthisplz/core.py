@@ -213,6 +213,15 @@ def html_elements(p: pathlib.Path) -> list[dict]:
     n = html_extract(rtext(p))["images"]
     return [{"id": "F01", "kind": "figure", "label": f"Images x{n}", "page": 0, "no_render": True}] if n else []
 
+def sniff_error(p: pathlib.Path) -> str:
+    """The reader is chosen by the file's extension. A PDF named .txt would be read as raw bytes, and the noise could be 'read' and marked. Check what the file IS."""
+    if p.is_dir() or not p.exists(): return ""
+    head = p.read_bytes()[:4096]; ext = p.suffix.lower()
+    if head.startswith(b"%PDF-") and ext != ".pdf": return f"{p.name} is a PDF but is named {ext or 'without an extension'}. Rename it to .pdf"
+    if head.startswith(b"PK\x03\x04") and ext not in OFFICE and ext not in (".zip", ".epub", ".odt", ".ods", ".odp", ".xlsm", ".jar", ".whl"): return f"{p.name} is a zip file (Office, EPUB or archive) but is named {ext or 'without an extension'}. Rename it"
+    if ext in (".txt", ".md", ".rst", ".log", ".csv", ".tsv", ".json", ".jsonl", ".html", ".htm", ".eml") and b"\0" in head: return f"{p.name} holds binary bytes, not text. It was not read"
+    return ""
+
 def load_text(p: pathlib.Path) -> str:
     if p.is_dir(): return bundle_cached(p)["text"]
     if p.suffix.lower() in (".html", ".htm"): return html_to_text(rtext(p))[1]
@@ -301,7 +310,9 @@ def chunk_text(o, cid):
 def cmd_extract(a):
     global LAYOUT
     LAYOUT = a.layout
-    src = find_file(a.file, allow_dir=True); text = load_text(src)
+    src = find_file(a.file, allow_dir=True)
+    if sniff_error(src): sys.exit("REFUSE: " + sniff_error(src))
+    text = load_text(src)
     out = pathlib.Path(a.outdir) if a.outdir else CACHE / sha_of(src)[:16]
     if HASH_DIR.fullmatch(out.name) and out.name != sha_of(src)[:16]:
         sys.exit(f"REFUSE: folder {out.name} is named after another source's hash. A cache folder holds only the source it is named after. Leave out the output folder, or pick another name")
@@ -816,6 +827,7 @@ def find_file(arg: str, allow_dir: bool = False) -> pathlib.Path:
     p = pathlib.Path(arg).expanduser()
     if allow_dir and p.is_dir(): return p
     if p.is_file(): refuse_if_not_readable(p); return p
+    if p.exists() and not p.is_dir(): sys.exit(f"REFUSE: {arg} is not a regular file (a pipe, device or socket). Give a real file")     # no fallback to another name
     for e in sorted(EXTS):
         if p.with_name(p.name + e).is_file(): return p.with_name(p.name + e)
     want = p.name.lower(); stem = pathlib.Path(want).stem if pathlib.Path(want).suffix in EXTS else want
@@ -855,6 +867,8 @@ VER = re.compile(r"(?i)\b(v\d+(?:\.\d+)*|version[ _-]?\d+(?:\.\d+)*|rev(?:ision)
 DATE = re.compile(r"\b(\d{4}[-_.]\d{2}[-_.]\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.? \d{1,2},? \d{4}|\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* \d{4})\b")
 IDS = re.compile(r"(?i)(arXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?|SSRN[^\n]{0,30}?\d{6,8}|10\.\d{4,9}/[^\s)\]]+)")
 
+BANNER = re.compile(r"(?i)^\s*(?:published|accepted|appeared|to appear|preprint|under review|submitted|proceedings|conference paper|copyright|©|working paper|draft|technical report|arxiv:)\b|published as a conference paper")
+
 def title_of(path: pathlib.Path, text: str) -> str:
     if path.is_dir(): return path.resolve().name
     if path.suffix.lower() in OFFICE and len(doc_of(path)["title"].split()) >= 2: return doc_of(path)["title"][:120]
@@ -863,9 +877,9 @@ def title_of(path: pathlib.Path, text: str) -> str:
         if len(t.split()) >= 2: return t[:120]
     if path.suffix.lower() == ".pdf":
         t = re.search(r"Title:\s+(.+)", run(["pdfinfo", str(path)]).stdout)
-        if t and len(t.group(1).split()) >= 3: return norm(t.group(1))
+        if t and len(t.group(1).split()) >= 3 and not BANNER.search(t.group(1)): return norm(t.group(1))       # a metadata title that is a venue banner is no title
     for ln in text.splitlines()[:25]:
-        if len(ln.split()) >= 3 and not re.match(r"(?i)\s*(abstract|page|\d)", ln): return norm(ln)[:120]
+        if len(ln.split()) >= 3 and not re.match(r"(?i)\s*(abstract|page|\d)", ln) and not BANNER.search(ln): return norm(ln)[:120]
     return path.stem
 
 def title_key(t: str) -> str: return " ".join(re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", t).lower())[:8])
@@ -1451,7 +1465,9 @@ def source_facts(src: pathlib.Path, text: str) -> dict:
     if "author" not in f and not src.is_dir() and sx in (".pdf", ".txt", ".md", ".html", ".htm", ".rtf", ".docx", ".odt"):
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]; t0 = f["title"][:25].lower()
         i = next((i for i, ln in enumerate(lines[:40]) if t0 and t0 in ln.lower()), None)
-        if i is not None and lines[i + 1:i + 3]: f["author_lines"] = [ln[:120] for ln in lines[i + 1:i + 3]]
+        if i is not None and lines[i + 1:i + 3]:                                         # up to 8 lines, to the abstract: a title can run over 3 lines and the names come after it
+            stop = next((j for j, ln in enumerate(lines[i + 1:i + 9]) if re.match(r"(?i)\s*(abstract|introduction|summary|1[ .]+introduction)\b", ln)), 8)
+            f["author_lines"] = [ln[:120] for ln in lines[i + 1:i + 1 + stop]] or [ln[:120] for ln in lines[i + 1:i + 3]]
     if f["kind"] not in ("pdf", "docx", "pptx", "odt", "epub", "rtf", "html", "htm") and "pages" not in f: f["pages_src"] = "none: this kind of source has no fixed pages"
     return f
 
@@ -1540,7 +1556,7 @@ def reextract_error(outdir, meta) -> str:
     import contextlib, tempfile
     src, opts = pathlib.Path(meta.get("source", "")), meta.get("opts")
     if not opts or not meta.get("chunk_sha"): return "meta.json has no extraction record (a cache from an old version, or edited). Run `extract --force` on the source"
-    if not src.exists(): return f"the source file is gone ({src}). The cache cannot be checked against it"
+    if not (src.is_file() or src.is_dir()): return f"the source file is gone or is not a regular file ({src}). The cache cannot be checked against it"
     if sha_of(src) != meta.get("sha256"): return "the source file changed since it was read. Read it again"
     with tempfile.TemporaryDirectory() as tmp:
         ns = argparse.Namespace(file=str(src), outdir=str(pathlib.Path(tmp) / "fresh"), force=True, **opts)
@@ -1587,6 +1603,7 @@ def cmd_verify(a):
     src_path = pathlib.Path(meta.get("source", ""))
     if a.source:
         want = find_file(a.source, allow_dir=True)
+        if pathlib.Path(meta.get("source", "")).suffix.lower() != want.suffix.lower(): bad.append(f"the folder was read as a {pathlib.Path(meta.get('source', '')).suffix or 'file without extension'} file ({meta.get('source')}), but {a.source} is {want.suffix or 'a file without extension'}")
         if sha_of(want) != meta.get("sha256"): bad.append(f"this folder was made from another source than {a.source} (hash {meta.get('sha256', '')[:16]}, source {meta.get('source')}). It does not prove a read of {a.source}")
     print(f"source: {meta.get('source')} (sha256 {meta.get('sha256', '')[:16]}). Check that this is the file you asked about, or pass --source <file>")
     off = [c["id"] for c in d["chunks"] if c.get("unchecked")]

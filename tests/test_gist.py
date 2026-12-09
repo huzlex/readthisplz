@@ -403,3 +403,28 @@ class ForgedCache(Case):
     def test_non_default_extraction_options_are_shown_by_verify(self):
         env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("real.txt", TEXT), "--tables", "skip"], env=env)); n = self.d / "n.md"; n.write_text("A claim (c001).\n")
         self.assertIn("non-default options (tables=skip)", cli(["verify", h, str(n)], env=env).stdout)
+
+    def test_a_pdf_named_txt_is_refused_and_a_different_extension_fails_source(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; p = self.d / "doc.pdf"; p.write_bytes(make_pdf(PAGES)); decoy = self.d / "doc.txt"; decoy.write_bytes(p.read_bytes())
+        r = cli(["extract", str(decoy)], env=env); self.assertEqual(r.returncode, 1); self.assertIn("is a PDF but is named .txt", r.stderr)
+        z = self.d / "z.txt"; z.write_bytes(b"PK\x03\x04" + b"x" * 400); self.assertIn("zip file", cli(["extract", str(z)], env=env).stderr)
+        b = self.d / "b.txt"; b.write_bytes(b"abc\x00" * 200); self.assertIn("binary bytes", cli(["extract", str(b)], env=env).stderr)
+        # text bytes under two names: the folder made from .md must not verify against --source name.txt
+        t1 = self.doc("a.md", TEXT); t2 = self.d / "a.txt"; t2.write_text(TEXT)
+        h = self.workdir(cli(["extract", t1], env=env)); n = self.d / "n.md"; n.write_text("A claim (c001).\n")
+        r = cli(["verify", h, str(n), "--source", str(t2)], env=env); self.assertIn("read as a .md file", r.stdout)
+
+    @unittest.skipIf(os.name == "nt", "FIFOs are POSIX")
+    def test_a_pipe_as_the_source_is_refused_not_replaced_by_a_look_alike_file(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; fifo = self.d / "doc.pdf"; os.mkfifo(fifo); (self.d / "doc.pdf.txt").write_text(TEXT)
+        r = cli(["extract", str(fifo)], env=env); self.assertEqual(r.returncode, 1); self.assertIn("not a regular file", r.stderr)
+
+
+class FactsBanner(Case):
+    """Measured on a real 43-page paper: pdfinfo said the title was 'Published as a conference paper at COLM 2025', and the 'lines under the title' were 2 title lines, with no names."""
+    def test_a_venue_banner_is_not_the_title_and_the_names_under_a_long_title_are_shown(self):
+        txt = ("Published as a conference paper at COLM 2025\n\nValues in the Wild:\nDiscovering and Analyzing Values in Real-World\nLanguage Model Interactions\n"
+               "Saffron Huang, Esin Durmus\nMiles McCain, Kunal Handa\nDeep Ganguli\nAnthropic\n\nAbstract\n" + TEXT)
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("p.txt", txt)], env=env)); r = cli(["facts", h], env=env)
+        self.assertIn("Title: Values in the Wild:", r.stdout); self.assertNotIn("Title: Published", r.stdout)
+        self.assertIn("Saffron Huang", r.stdout); self.assertIn("Deep Ganguli", r.stdout); self.assertNotIn("Ledger Pipeline Report", r.stdout.split("OVERVIEW")[0])
