@@ -75,4 +75,29 @@ class C(unittest.TestCase):
     def test_missing_name_is_refused(self):
         self.assertNotEqual(self.rr_in(self.d, "check", "nothing-like-this-zzz").returncode, 0)
 
+
+    def test_html_pages_are_read_as_text_not_markup_and_get_their_own_titles(self):
+        for n, title in (("a", "Alpha Study of Widgets"), ("b", "Beta Study of Gadgets")):
+            (self.d / f"{n}.html").write_text(f"<!DOCTYPE html><html><head><title>{title} | Site</title><script>var secret=1;</script><style>.x{{}}</style></head>"
+                                              f"<body><nav>Menu Home</nav><article><h1>{title}</h1><p>" + " ".join(f"{n}word{i}" for i in range(300)) + "</p></article></body></html>", encoding="utf-8")
+        r = self.rr("scan", str(self.d)); self.assertIn("2 files, 2 papers", r.stdout)
+        out = self.rr("extract", str(self.d / "a.html")).stdout; h = pathlib.Path(self.env["RR_CACHE"]) / [l for l in out.splitlines() if l.startswith("work dir:")][0].split("work dir:")[1].strip().replace(chr(92), "/").split("/")[-1]
+        body = (h / "chunks" / "c001.txt").read_text(encoding="utf-8")
+        self.assertNotIn("<", body); self.assertNotIn("secret", body); self.assertNotIn("Menu Home", body); self.assertIn("aword5", body)
+
+
+    def test_web_page_dates_come_from_the_top_not_the_related_posts_at_the_bottom(self):
+        body = " ".join(f"w{i}" for i in range(400))
+        (self.d / "post.html").write_text(f"<html><head><title>My Study of Things</title></head><body><h1>My Study of Things</h1><p>Published Aug 1, 2025</p><p>{body}</p>"
+                                          f"<ul><li>Older post Jan 9, 2024</li><li>Another May 14, 2023</li></ul></body></html>", encoding="utf-8")
+        out = self.rr("check", str(self.d / "post.html")).stdout
+        self.assertIn("Aug 1, 2025 (published) [text-start]", out); self.assertNotIn("Jan 9, 2024", out); self.assertNotIn("May 14, 2023", out)
+
+
+    def test_a_labelled_published_date_beats_other_dates_near_the_top(self):
+        body = " ".join(f"w{i}" for i in range(50))
+        (self.d / "p.html").write_text(f"<html><head><title>Another Study of Things</title></head><body><p>Previous: Jun 17, 2024</p><p>Published Aug 1, 2025</p><p>{body}</p></body></html>", encoding="utf-8")
+        out = self.rr("check", str(self.d / "p.html")).stdout
+        self.assertIn("Aug 1, 2025 (published)", out); self.assertNotIn("Jun 17, 2024", out)
+
 if __name__ == "__main__": unittest.main()

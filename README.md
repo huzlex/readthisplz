@@ -120,6 +120,8 @@ If several files match, it lists them and asks. It never guesses.
 `check` and `scan` show version evidence and where they found it: file name, folder name, the start of the text, or the end.
 Example: `2 March 2026 [text-start]`. The tool does not pick the newest version. You compare the evidence and choose.
 
+For saved web pages (`.html`), scripts, menus and tags are stripped before reading. Only the top of the page is searched for dates, and a labelled `Published <date>` wins. Dates in a "related posts" list at the bottom are ignored.
+
 ## Where things are saved
 
 - Cache: `~/.claude/readthisplz-cache/<hash>/`. Change it with the `RR_CACHE` environment variable.

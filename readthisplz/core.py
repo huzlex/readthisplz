@@ -16,7 +16,7 @@
 """
 import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
@@ -49,7 +49,18 @@ def norm(s):
 
 LAYOUT = False        # set by extract --layout. Default is reading order: two-column PDFs stay contiguous.
 
+def html_to_text(raw: str) -> tuple[str, str]:
+    """(title, readable text). Web pages are markup: scripts, styles and tags must not count as the paper."""
+    import html as _h
+    title = re.search(r"(?is)<title[^>]*>(.*?)</title>", raw)
+    t = re.sub(r"(?is)<(script|style|noscript|svg|head|nav|footer|form)\b.*?</\1>", " ", raw)
+    t = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|section|article|blockquote|pre)>", "\n\n", t)
+    t = _h.unescape(re.sub(r"<[^>]+>", " ", t))
+    t = "\n\n".join(re.sub(r"[ \t\r\f\v]+", " ", x).strip() for x in re.split(r"\n\s*\n", t) if x.strip())
+    return (norm(_h.unescape(re.sub(r"<[^>]+>", "", title.group(1)))) if title else ""), t
+
 def load_text(p: pathlib.Path) -> str:
+    if p.suffix.lower() in (".html", ".htm"): return html_to_text(rtext(p))[1]
     if p.suffix.lower() == ".pdf":
         r = run(["pdftotext"] + (["-layout"] if LAYOUT else []) + [str(p), "-"])
         if r.returncode: sys.exit(f"pdftotext failed: {r.stderr[:200]}")
@@ -183,6 +194,9 @@ DATE = re.compile(r"\b(\d{4}[-_.]\d{2}[-_.]\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|
 IDS = re.compile(r"(?i)(arXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?|SSRN[^\n]{0,30}?\d{6,8}|10\.\d{4,9}/[^\s)\]]+)")
 
 def title_of(path: pathlib.Path, text: str) -> str:
+    if path.suffix.lower() in (".html", ".htm"):
+        t = html_to_text(rtext(path))[0]
+        if len(t.split()) >= 2: return t[:120]
     if path.suffix.lower() == ".pdf":
         t = re.search(r"Title:\s+(.+)", run(["pdfinfo", str(path)]).stdout)
         if t and len(t.group(1).split()) >= 3: return norm(t.group(1))
@@ -196,6 +210,9 @@ def hints(path: pathlib.Path, text: str) -> dict:
     """Version evidence, each with WHERE it was found. Evidence only; the reader decides."""
     where = {"filename": path.stem, "folder": "/".join(path.resolve().parts[-3:-1]),
              "text-start": text[:4000], "text-end": text[-2000:]}
+    if path.suffix.lower() in (".html", ".htm"):
+        where.pop("text-end")          # a web page ends with 'related posts': their dates are not this page's version
+        where["text-start"] = text[:1200]   # the page's own 'Published <date>' sits at the very top
     h = {"versions": [], "dates": [], "ids": []}
     for loc, src in where.items():
         src = src.replace("_", " ")                            # \b does not split on '_', so 'w_v1.2' would be missed
@@ -203,6 +220,9 @@ def hints(path: pathlib.Path, text: str) -> dict:
         h["versions"] += [f"{m} [{loc}]" for m in dict.fromkeys(rx.findall(src))]
         h["dates"] += [f"{m} [{loc}]" for m in dict.fromkeys(DATE.findall(src))]
         if loc.startswith("text"): h["ids"] += [norm(m) + f" [{loc}]" for m in dict.fromkeys(IDS.findall(src))]
+    if path.suffix.lower() in (".html", ".htm"):      # a labelled date ('Published Aug 1, 2025') beats any other date near the top
+        lab = re.search(r"(?i)\b(published|posted|updated|date)\b\s*:?\s*(" + DATE.pattern.strip(r"\b") + ")", text[:1200])
+        if lab: h["dates"] = [f"{lab.group(2)} ({lab.group(1).lower()}) [text-start]"]
     h["mtime"] = int(path.stat().st_mtime)
     return h
 
