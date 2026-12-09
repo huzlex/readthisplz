@@ -54,7 +54,7 @@ class E(unittest.TestCase):
     def mark_all(self, h):
         for c in json.loads((h / "ledger.json").read_text())["chunks"]:
             t = (h / "chunks" / f"{c['id']}.txt").read_text().split()
-            m = self.rr("mark", str(h), c["id"], "--quote", " ".join(t[-8:]), "--gist", "this chunk was read in the test"); self.assertEqual(m.returncode, 0, m.stderr)
+            m = self.rr("mark", str(h), c["id"], "--quote", " ".join(t[-8:]), "--gist", "this chunk was read in the test " + c["id"]); self.assertEqual(m.returncode, 0, m.stderr)
 
     def test_inventory_finds_table_figure_and_equation_page(self):
         h, out = self.extract(); els = json.loads((h / "ledger.json").read_text())["elements"]
@@ -73,9 +73,9 @@ class E(unittest.TestCase):
 
     def test_verify_fails_until_notes_name_every_unread_element(self):
         h, _ = self.extract(); self.mark_all(h)
-        n = self.d / "n.md"; n.write_text("Summary only.\n")
+        n = self.d / "n.md"; n.write_text("Summary only (c001).\n")
         r = self.rr("verify", str(h), str(n)); self.assertNotEqual(r.returncode, 0); self.assertIn("Fig 1", r.stdout)
-        n.write_text("Summary.\n\nNot read: Fig 1, Eq p4\n")
+        n.write_text("Summary (c001).\n\nNot read: Fig 1, Eq p4\n")
         self.assertEqual(self.rr("verify", str(h), str(n)).returncode, 0, self.rr("verify", str(h), str(n)).stdout)
 
     def test_view_needs_the_code_printed_on_the_image_and_a_real_gist(self):
@@ -88,7 +88,7 @@ class E(unittest.TestCase):
         self.assertNotEqual(self.rr("view", str(h), "F01", "--code", "ab12", "--gist", "too short").returncode, 0)
         ok = self.rr("view", str(h), "F01", "--code", "ab12", "--gist", "a line chart rising from 1 to 4 over the horizon"); self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("viewed", self.rr("status", str(h)).stdout.lower())
-        self.mark_all(h); n = self.d / "n.md"; n.write_text("Not read: Eq p4\n")
+        self.mark_all(h); n = self.d / "n.md"; n.write_text("Claim (c001).\nNot read: Eq p4\n")
         self.assertEqual(self.rr("verify", str(h), str(n)).returncode, 0)      # Fig 1 viewed, only Eq listed
 
     def test_non_pdf_has_no_elements(self):
@@ -157,7 +157,7 @@ class E(unittest.TestCase):
         self.assertIn("\n", txt); self.assertNotIn("\\n", txt)                                                                           # real newlines, never a literal backslash-n
         self.mark_all(h); st = self.rr("status", str(h)).stdout; self.assertIn("figures 1 (NOT READ 0)", st)
         lim = self.rr("limits", str(h)).stdout; self.assertIn("Partly read: 1 figure(s)", lim); self.assertIn("Fig 1", lim); self.assertIn("Shapes, trends", lim)
-        n = self.d / "n.md"; n.write_text("Summary only.\n"); self.assertEqual(self.rr("verify", str(h), str(n)).returncode, 0, self.rr("verify", str(h), str(n)).stdout)   # nothing unread to name
+        n = self.d / "n.md"; n.write_text("Summary only (c001).\n"); self.assertEqual(self.rr("verify", str(h), str(n)).returncode, 0, self.rr("verify", str(h), str(n)).stdout)   # nothing unread to name
 
     def test_figure_text_can_be_switched_off_and_the_figure_is_then_not_read(self):
         labels = [(w, 6) for w in ("Latency", "Backend", "0.92", "0.40", "12.5%", "Lexical")]

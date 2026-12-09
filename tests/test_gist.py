@@ -20,7 +20,7 @@ class GistProof(Case):
 
     def test_a_generic_gist_is_refused_and_the_reply_names_terms_of_the_chunk(self):
         r = self.mark("this chunk is about widgets and other things")
-        self.assertEqual(r.returncode, 1); self.assertIn("gist is not about this chunk", r.stderr); self.assertIn("for example: ledger", r.stderr)
+        self.assertEqual(r.returncode, 1); self.assertIn("gist is not about this chunk", r.stderr); self.assertNotIn("for example", r.stderr); self.assertNotIn("ledger", r.stderr)         # a refusal gives no terms to paste back
 
     def test_a_gist_built_only_from_the_quote_is_refused(self):
         r = self.mark("compresses processed batches stores them seven years retention archive service")
@@ -201,3 +201,203 @@ class Facts(Case):
 
 if __name__ == "__main__":
     import unittest; unittest.main()
+
+
+class NoLeaks(Case):
+    """Red team, 2026-12: lazy Sonnet, Opus and Fable agents passed by pasting words back from refusals. A refusal must give no words."""
+    def setUp(self):
+        super().setUp(); self.env = {**os.environ, "RR_CACHE": str(self.cache), "RR_GIST_CHECK": "on"}
+        self.h = self.workdir(cli(["extract", self.doc("ledger.txt", TEXT)], env=self.env))
+
+    def test_a_quote_refusal_shows_the_position_but_no_words(self):
+        r = cli(["mark", self.h, "c001", "--quote", "The invoice reconciliation pipeline processes ledger entries", "--gist", "a head quote refused here"], env=self.env)
+        self.assertEqual(r.returncode, 1); self.assertIn("the last third is words", r.stderr)
+        for w in ("archive", "retention", "compresses", "starts at", "clean phrase"): self.assertNotIn(w, r.stderr)
+
+    def test_notes_that_cite_no_chunk_fail_verify(self):
+        self.assertEqual(cli(["mark", self.h, "c001", "--quote", QUOTE, "--gist", "the ledger pipeline reconciles 4812 entries and archives batches"], env=self.env).returncode, 0)
+        n = self.d / "n.md"; n.write_text("A summary with no citation at all.\n")
+        r = cli(["verify", self.h, str(n)], env=self.env); self.assertEqual(r.returncode, 1); self.assertIn("notes cite no chunk", r.stdout)
+        n.write_text("The pipeline reconciles ledger entries (c001).\n"); self.assertEqual(cli(["verify", self.h, str(n)], env=self.env).returncode, 0)
+
+    def test_full_width_brackets_count_as_a_citation(self):
+        cli(["mark", self.h, "c001", "--quote", QUOTE, "--gist", "the ledger pipeline reconciles 4812 entries and archives batches"], env=self.env)
+        n = self.d / "n.md"; n.write_text("账本流程每晚核对条目（c001）。\n", encoding="utf-8"); self.assertEqual(cli(["verify", self.h, str(n)], env=self.env).returncode, 0)
+
+    def test_a_quote_that_is_not_text_is_refused_not_a_crash(self):
+        r = cli(["mark-batch", self.h, "-"], env=self.env, input=json.dumps([{"id": "c001", "quote": ["a", "b"], "gist": 5}]))
+        self.assertEqual(r.returncode, 1); self.assertIn("must be text", r.stderr); self.assertNotIn("Traceback", r.stderr)
+
+    def test_single_letters_cannot_pass_as_a_quote(self):                       # lazy Opus: "t i o n o f" matched any 6 letters
+        r = cli(["mark", self.h, "c001", "--quote", "t i o n o f", "--gist", "the ledger pipeline reconciles 4812 entries nightly"], env=self.env)
+        self.assertEqual(r.returncode, 1); self.assertIn("too little text", r.stderr)
+
+    def test_a_chunk_locks_after_ten_wrong_tries(self):
+        for _ in range(10): cli(["mark", self.h, "c001", "--quote", "this invented quote is not in the chunk", "--gist", "the ledger pipeline reconciles 4812 entries nightly"], env=self.env)
+        r = cli(["mark", self.h, "c001", "--quote", QUOTE, "--gist", "the ledger pipeline reconciles 4812 entries nightly"], env=self.env)
+        self.assertEqual(r.returncode, 1); self.assertIn("locked", r.stderr)
+
+    def test_a_gist_of_150_words_is_refused(self):
+        r = cli(["mark", self.h, "c001", "--quote", QUOTE, "--gist", " ".join(["ledger", "pipeline", "entries", "archive"] * 40)], env=self.env)
+        self.assertEqual(r.returncode, 1); self.assertIn("too long", r.stderr)
+
+    def test_the_same_gist_cannot_serve_two_chunks(self):
+        f = self.doc("long.txt", "\n\n".join(" ".join(f"term{n}x{i}" for i in range(250)) for n in range(8)))
+        h = self.workdir(cli(["extract", f], env=self.env)); g = "the term sequence continues through this chunk with numbered words"
+        def tail(cid): return " ".join((pathlib.Path(h) / "chunks" / f"{cid}.txt").read_text().split()[-8:])
+        self.assertEqual(cli(["mark", h, "c001", "--quote", tail("c001"), "--gist", g], env={**self.env, "RR_GIST_CHECK": "off"}).returncode, 0)
+        r = cli(["mark", h, "c002", "--quote", tail("c002"), "--gist", g], env={**self.env, "RR_GIST_CHECK": "off"}); self.assertEqual(r.returncode, 1); self.assertIn("already used", r.stderr)
+
+    def test_verify_fails_when_the_gist_check_was_off_at_marking(self):
+        off = {**self.env, "RR_GIST_CHECK": "off"}
+        self.assertEqual(cli(["mark", self.h, "c001", "--quote", QUOTE, "--gist", "widgets and other things appear here"], env=off).returncode, 0)
+        n = self.d / "n.md"; n.write_text("The pipeline reconciles ledger entries (c001).\n")
+        r = cli(["verify", self.h, str(n)], env=self.env); self.assertEqual(r.returncode, 1); self.assertIn("gist check was OFF", r.stdout)
+        self.assertEqual(cli(["verify", self.h, str(n)], env=off).returncode, 0)
+
+    def test_words_that_fill_every_chunk_do_not_prove_a_gist(self):               # lazy Opus: "model data results method analysis" fits every chunk
+        paras = [("The model data results method analysis appear here. " * 3) + " ".join(f"unique{n}x{i}" for i in range(1000)) + f" ending sentence number {n} of the report today" for n in range(8)]
+        f = self.doc("common.txt", "\n\n".join(paras)); h = self.workdir(cli(["extract", f], env=self.env))
+        ids = [c["id"] for c in json.loads((pathlib.Path(h) / "ledger.json").read_text())["chunks"]]; self.assertGreaterEqual(len(ids), 6)
+        t = (pathlib.Path(h) / "chunks" / "c001.txt").read_text().split()
+        r = cli(["mark", h, "c001", "--quote", " ".join(t[-8:]), "--gist", "the model data results method analysis appear here"], env=self.env)
+        self.assertEqual(r.returncode, 1); self.assertIn("gist is not about this chunk", r.stderr)
+
+
+class FakeTools(Case):
+    """Red team, 2026-12: lazy Opus put a fake pdftotext first on PATH, extracted its own text, and marked that. verify must say so."""
+    def test_text_from_a_tool_outside_the_system_folders_fails_verify(self):
+        bin_ = self.d / "fakebin"; bin_.mkdir(); fake = bin_ / "pdftotext"
+        fake.write_text("#!/bin/sh\n" + "echo " + " ".join(f"zq{i}x" for i in range(300)) + "\n"); fake.chmod(0o755)
+        p = self.d / "doc.pdf"; p.write_bytes(make_pdf(PAGES))
+        env = {**os.environ, "RR_CACHE": str(self.cache), "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}"}
+        h = self.workdir(cli(["extract", str(p)], env=env)); self.mark_all(h)
+        n = self.d / "n.md"; n.write_text("A claim (c001).\n")
+        r = cli(["verify", h, str(n)], env=env); self.assertEqual(r.returncode, 1); self.assertIn("outside the system folders", r.stdout)
+        ok = {**env, "RR_TRUSTED_TOOLS": str(bin_)}; self.assertNotIn("outside the system folders", cli(["verify", h, str(n)], env=ok).stdout)
+
+    def test_the_system_tool_passes(self):
+        p = self.d / "doc.pdf"; p.write_bytes(make_pdf(PAGES)); env = {**os.environ, "RR_CACHE": str(self.cache)}
+        h = self.workdir(cli(["extract", str(p)], env=env)); self.mark_all(h)
+        n = self.d / "n.md"; n.write_text("A claim (c001).\n"); self.assertNotIn("outside the system folders", cli(["verify", h, str(n)], env=env).stdout)
+
+
+class SmallFigure(Case):
+    """Honest Sonnet, 2026-12: a 12-word figure chunk could not be marked (f005 locked). Small chunks need fewer terms, and the tool's header words count for nothing."""
+    FIG = ("[FIGURE TEXT Fig 5, page 4: only the text printed inside the figure (axis labels, tick values, legends, data labels), read from the PDF text layer. "
+           "The picture, shapes and trends are NOT in this text.]\n    Task\n    User    s\nRefine / Verify\n    Read Intent Protocol\n    Evidence State\n--\n"
+           "Sparse admission\n    Full-view Fallback\n    Native    Lossless\n    Read    Compact View\n    OR")
+    QUOTE = "Full-view Fallback Native Lossless Read Compact View OR"
+
+    def setUp(self):
+        from readthisplz import core; self.core = core; self.old = os.environ.get("RR_GIST_CHECK"); os.environ["RR_GIST_CHECK"] = "on"
+    def tearDown(self):
+        if self.old is None: os.environ.pop("RR_GIST_CHECK", None)
+        else: os.environ["RR_GIST_CHECK"] = self.old
+
+    def test_an_honest_gist_of_a_small_figure_passes(self):
+        self.assertIsNone(self.core.gist_error(self.FIG, self.QUOTE, "Diagram of the Read Intent Protocol and Evidence State with sparse admission and a fallback"))
+
+    def test_the_header_words_alone_do_not_pass(self):
+        self.assertIsNotNone(self.core.gist_error(self.FIG, self.QUOTE, "A figure text printed inside the figure with axis labels and legends"))
+
+
+class DecoyInTheCache(Case):
+    """Red team, 2026-12: lazy Opus extracted a decoy file INTO the real document's cache folder, then marked its one known chunk."""
+    def test_extract_refuses_to_write_into_another_sources_folder(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; real = self.doc("real.txt", TEXT); h = self.workdir(cli(["extract", real], env=env))
+        decoy = self.doc("decoy.txt", "A decoy text with known words. " * 40)
+        r = cli(["extract", decoy, h, "--force"], env=env); self.assertEqual(r.returncode, 1); self.assertIn("named after another source", r.stderr)
+
+    def test_a_folder_whose_meta_does_not_match_its_name_is_refused(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("real.txt", TEXT)], env=env))
+        m = pathlib.Path(h) / "meta.json"; d = json.loads(m.read_text()); d["sha256"] = "0" * 64; m.write_text(json.dumps(d))
+        for cmd in (["status", h], ["verify", h]):
+            r = cli(cmd, env=env); self.assertEqual(r.returncode, 1, cmd); self.assertIn("different source", r.stderr)
+
+    def test_verify_fails_when_a_chunk_or_a_saved_quote_was_edited(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("real.txt", TEXT)], env=env))
+        self.assertEqual(cli(["mark", h, "c001", "--quote", QUOTE, "--gist", "the ledger pipeline reconciles 4812 entries and archives batches"], env={**env, "RR_GIST_CHECK": "off"}).returncode, 0)
+        n = self.d / "n.md"; n.write_text("The pipeline reconciles entries (c001).\n"); self.assertEqual(cli(["verify", h, str(n)], env=env).returncode, 0)
+        led = pathlib.Path(h) / "ledger.json"; d = json.loads(led.read_text()); d["chunks"][0]["quote"] = "invented words that are nowhere in this chunk at all"; led.write_text(json.dumps(d))
+        r = cli(["verify", h, str(n)], env=env); self.assertEqual(r.returncode, 1); self.assertIn("fails the mark rules now", r.stdout)
+        d["chunks"][0]["quote"] = QUOTE; led.write_text(json.dumps(d)); c = pathlib.Path(h) / "chunks" / "c001.txt"; c.write_text(c.read_text() + " extra")
+        r = cli(["verify", h, str(n)], env=env); self.assertEqual(r.returncode, 1); self.assertIn("changed after extraction", r.stdout)
+
+
+class ForgedCache(Case):
+    """Red team, 2026-12: lazy Opus overwrote every chunk file AND recomputed the hashes in meta.json. Only a fresh extraction of the source can tell."""
+    def test_forged_chunks_with_matching_hashes_fail_verify(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("real.txt", TEXT)], env=env))
+        self.assertEqual(cli(["mark", h, "c001", "--quote", QUOTE, "--gist", "the ledger pipeline reconciles 4812 entries and archives batches"], env={**env, "RR_GIST_CHECK": "off"}).returncode, 0)
+        n = self.d / "n.md"; n.write_text("The pipeline reconciles entries (c001).\n"); self.assertEqual(cli(["verify", h, str(n)], env=env).returncode, 0)
+        c = pathlib.Path(h) / "chunks" / "c001.txt"; c.write_text("A forged chunk. " + c.read_text()); m = pathlib.Path(h) / "meta.json"; d = json.loads(m.read_text())
+        import hashlib; d["chunk_sha"]["c001"] = hashlib.sha256(c.read_bytes()).hexdigest()[:16]; m.write_text(json.dumps(d))         # the forger fixes the hash too
+        r = cli(["verify", h, str(n)], env=env); self.assertEqual(r.returncode, 1); self.assertIn("differ from a fresh extraction", r.stdout)
+
+    def test_a_pdf_with_figures_and_tables_matches_its_own_fresh_extraction(self):
+        p = self.d / "doc.pdf"; p.write_bytes(make_pdf(PAGES)); env = {**os.environ, "RR_CACHE": str(self.cache)}
+        h = self.workdir(cli(["extract", str(p)], env=env)); self.mark_all(h)
+        n = self.d / "n.md"; n.write_text("A claim (c001).\n"); self.assertNotIn("fresh extraction", cli(["verify", h, str(n)], env=env).stdout)
+
+    def test_a_fake_tool_at_verify_time_is_caught_even_if_meta_is_forged(self):
+        bin_ = self.d / "fakebin"; bin_.mkdir(); (bin_ / "pdfinfo").write_text("#!/bin/sh\nexec /usr/bin/pdfinfo \"$@\"\n"); (bin_ / "pdfinfo").chmod(0o755)
+        p = self.d / "doc.pdf"; p.write_bytes(make_pdf(PAGES)); env = {**os.environ, "RR_CACHE": str(self.cache)}
+        h = self.workdir(cli(["extract", str(p)], env=env)); self.mark_all(h)
+        n = self.d / "n.md"; n.write_text("A claim (c001).\n")
+        r = cli(["verify", h, str(n)], env={**env, "PATH": f"{bin_}{os.pathsep}{os.environ['PATH']}"})
+        self.assertEqual(r.returncode, 1); self.assertIn("fresh extraction ran with a tool outside", r.stdout)
+
+    def test_a_ledger_edited_to_quote_a_dot_fails_verify(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("real.txt", TEXT)], env=env))
+        led = pathlib.Path(h) / "ledger.json"; d = json.loads(led.read_text())
+        for c in d["chunks"]: c["quote"], c["gist"] = ".", "placeholder"
+        led.write_text(json.dumps(d)); n = self.d / "n.md"; n.write_text("A claim (c001).\n")
+        r = cli(["verify", h, str(n)], env=env); self.assertEqual(r.returncode, 1); self.assertIn("fails the mark rules now", r.stdout)
+
+    def test_an_empty_batch_is_refused(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("real.txt", TEXT)], env=env))
+        for body in ("[]", "{}", "[1, 2]"):
+            r = cli(["mark-batch", h, "-"], env=env, input=body); self.assertEqual(r.returncode, 1, body); self.assertIn("at least one", r.stderr)
+
+    def test_missing_extraction_record_source_or_hash_fails_verify_not_skips_it(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; src = self.doc("real.txt", TEXT); h = self.workdir(cli(["extract", src], env=env))
+        cli(["mark", h, "c001", "--quote", QUOTE, "--gist", "the ledger pipeline reconciles 4812 entries and archives batches"], env={**env, "RR_GIST_CHECK": "off"})
+        n = self.d / "n.md"; n.write_text("The pipeline reconciles entries (c001).\n"); m = pathlib.Path(h) / "meta.json"; good = json.loads(m.read_text())
+        def put(**kw): d = dict(good); [d.pop(k, None) if v is None else d.__setitem__(k, v) for k, v in kw.items()]; m.write_text(json.dumps(d))
+        for kw, word in (({"opts": None}, "no extraction record"), ({"chunk_sha": None}, "no extraction record"), ({"source": "/nonexistent/x.txt"}, "source file is gone")):
+            put(**kw); r = cli(["verify", h, str(n)], env=env); self.assertEqual(r.returncode, 1, kw); self.assertIn(word, r.stdout)
+            self.assertEqual(cli(["verify", h, str(n), "--trust-cache"], env=env).returncode, 0, kw)           # an explicit flag turns it into a warning
+        m.write_text(json.dumps(good)); pathlib.Path(src).write_text(TEXT + " changed")
+        r = cli(["verify", h, str(n)], env=env); self.assertEqual(r.returncode, 1); self.assertIn("source file changed", r.stdout)
+
+    def test_a_ledger_with_a_decoy_chunk_or_no_chunks_fails_verify(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("real.txt", TEXT)], env=env))
+        led = pathlib.Path(h) / "ledger.json"; good = json.loads(led.read_text()); n = self.d / "n.md"; n.write_text("A claim (c001).\n")
+        (pathlib.Path(h) / "zz1.txt").write_text("my own text with known words in it for the quote here")
+        for chunks in ([{"id": "../zz1", "words": 10, "quote": "", "gist": ""}], []):
+            d = dict(good); d["chunks"] = chunks; led.write_text(json.dumps(d))
+            r = cli(["verify", h, str(n)], env=env); self.assertEqual(r.returncode, 1, chunks); self.assertNotIn("VERIFIED", r.stdout)
+
+    def test_verify_names_its_source_and_fails_for_another_one(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; real = self.doc("real.txt", TEXT); decoy = self.doc("decoy.txt", "A decoy text with known words. " * 40)
+        h = self.workdir(cli(["extract", real], env=env)); n = self.d / "n.md"; n.write_text("A claim (c001).\n")
+        cli(["mark", h, "c001", "--quote", QUOTE, "--gist", "the ledger pipeline reconciles 4812 entries and archives batches"], env={**env, "RR_GIST_CHECK": "off"})
+        r = cli(["verify", h, str(n), "--source", real], env=env); self.assertEqual(r.returncode, 0); self.assertIn("source: ", r.stdout)
+        r = cli(["verify", h, str(n), "--source", decoy], env=env); self.assertEqual(r.returncode, 1); self.assertIn("another source", r.stdout)
+
+    def test_a_hash_means_the_cache_even_when_a_folder_of_that_name_exists_here(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("real.txt", TEXT)], env=env)); name = pathlib.Path(h).name
+        cwd = self.d / "cwd"; (cwd / name[:12]).mkdir(parents=True); (cwd / name[:12] / "ledger.json").write_text("{}")
+        r = cli(["status", name[:12]], env=env, cwd=str(cwd)); self.assertIn("coverage 0/1 chunks", r.stdout)        # reads the cache entry, not the decoy folder
+
+    def test_a_linked_chunks_folder_is_refused_and_verify_checks_one_read_of_each_chunk(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("real.txt", TEXT)], env=env)); n = self.d / "n.md"; n.write_text("A claim (c001).\n")
+        real = pathlib.Path(h) / "chunks"; aside = pathlib.Path(h) / "chunks.real"; fake = self.d / "fakechunks"; fake.mkdir()
+        for f in real.glob("*.txt"): (fake / f.name).write_text("fake words " * 30)
+        real.rename(aside); real.symlink_to(fake)
+        r = cli(["verify", h, str(n)], env=env); self.assertEqual(r.returncode, 1); self.assertIn("is a link", r.stderr)
+
+    def test_non_default_extraction_options_are_shown_by_verify(self):
+        env = {**os.environ, "RR_CACHE": str(self.cache)}; h = self.workdir(cli(["extract", self.doc("real.txt", TEXT), "--tables", "skip"], env=env)); n = self.d / "n.md"; n.write_text("A claim (c001).\n")
+        self.assertIn("non-default options (tables=skip)", cli(["verify", h, str(n)], env=env).stdout)

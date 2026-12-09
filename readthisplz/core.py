@@ -14,15 +14,26 @@
   rtplz verify <outdir> [note.md ...]      exit 1 unless coverage 100% and every cited quote is verbatim
   rtplz vault <outdir> <vaultdir> [--keywords a,b,c]   build the Obsidian vault
 """
-import argparse, collections, hashlib, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, unicodedata, urllib.error, urllib.parse, urllib.request
+import argparse, collections, hashlib, io, json, os, pathlib, platform, re, secrets, shutil, subprocess, sys, unicodedata, urllib.error, urllib.parse, urllib.request
 
-__version__ = "0.11.1"
+__version__ = "0.12.0"
 for _s in (sys.stdout, sys.stderr):                       # Windows consoles default to cp1252 and crash on unicode
     try: _s.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError): pass
 
+TOOLS_USED: dict = {}
+TRUSTED_DIRS = ("/usr/", "/bin/", "/sbin/", "/opt/homebrew/", "/opt/local/", "/snap/", "/nix/store/")
+
+def untrusted_tools(tools: dict) -> list:
+    """Tools that gave us the text but sit outside the system folders (a fake pdftotext first on PATH could feed any text). RR_TRUSTED_TOOLS adds folders. Not checked on Windows."""
+    if os.name == "nt": return []
+    extra = tuple(x.rstrip("/") + "/" for x in os.environ.get("RR_TRUSTED_TOOLS", "").split(os.pathsep) if x)
+    return [f"{n} = {p}" for n, p in tools.items() if not str(p).startswith(TRUSTED_DIRS + extra)]
+
 def run(cmd, **kw):
     """subprocess with UTF-8 text and a friendly error when a poppler tool is missing."""
+    w = shutil.which(cmd[0])
+    if w: TOOLS_USED[str(cmd[0])] = os.path.realpath(w)
     try: return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
     except FileNotFoundError:
         sys.exit(f"REFUSE: '{cmd[0]}' not found. Install poppler, then run: rtplz doctor")
@@ -264,15 +275,33 @@ def chunk(text: str) -> list[str]:
     return out
 
 def ledger_path(o): return pathlib.Path(o) / "ledger.json"
-def load(o): return json.loads(rtext(ledger_path(o)))
+HASH_DIR = re.compile(r"[0-9a-f]{16}")
+
+def home_error(o) -> str:
+    """A cache folder is named after the source's hash. If its meta holds a different hash, another source's text was put in it (red team: a decoy file extracted into the real folder)."""
+    p = pathlib.Path(o)
+    if not HASH_DIR.fullmatch(p.name) or not (p / "meta.json").exists(): return ""
+    sha = json.loads(rtext(p / "meta.json")).get("sha256", "")
+    return "" if not sha or sha[:16] == p.name else f"folder {p.name} holds the text of a different source (hash {sha[:16]}). The cache was overwritten. Delete the folder and run `rtplz read` again"
+
+def load(o):
+    err = home_error(o)
+    if err: sys.exit("REFUSE: " + err)
+    return json.loads(rtext(ledger_path(o)))
 def save(o, d): wtext(ledger_path(o), json.dumps(d, indent=1))
-def chunk_text(o, cid): return rtext(pathlib.Path(o) / "chunks" / f"{cid}.txt")
+PIN: dict = {}        # verify reads every chunk file ONCE and checks those bytes everywhere: a file swapped during the run cannot pass one check and fail another
+
+def chunk_text(o, cid):
+    if (str(o), cid) in PIN: return PIN[(str(o), cid)].decode("utf-8", errors="replace")
+    return rtext(pathlib.Path(o) / "chunks" / f"{cid}.txt")
 
 def cmd_extract(a):
     global LAYOUT
     LAYOUT = a.layout
     src = find_file(a.file, allow_dir=True); text = load_text(src)
     out = pathlib.Path(a.outdir) if a.outdir else CACHE / sha_of(src)[:16]
+    if HASH_DIR.fullmatch(out.name) and out.name != sha_of(src)[:16]:
+        sys.exit(f"REFUSE: folder {out.name} is named after another source's hash. A cache folder holds only the source it is named after. Leave out the output folder, or pick another name")
     if (out / "ledger.json").exists() and not a.force:
         sys.exit(f"CACHED at {out}. Same bytes already extracted. Use recall, or --force to redo.")
     if ulen(text) > MAX_WORDS:
@@ -320,8 +349,10 @@ def cmd_extract(a):
     ids = [f"c{i:03d}" for i in range(1, prose + 1)] + [f"t{i:03d}" for i in range(1, len(tchunks) + 1)] + [f"f{i:03d}" for i in range(1, len(fchunks) + 1)] + [f"q{i:03d}" for i in range(1, len(qchunks) + 1)]
     allc = chunks + tchunks + fchunks + qchunks
     for cid, c in zip(ids, allc): wtext(out / "chunks" / f"{cid}.txt", c)
+    chunk_sha = {cid: hashlib.sha256((out / "chunks" / f"{cid}.txt").read_bytes()).hexdigest()[:16] for cid in ids}
     wtext(out / "meta.json", json.dumps({"source": str(src.resolve()), "sha256": sha_of(src), "title": title_of(src, text),
-        "title_key": title_key(title_of(src, text)), "url": url_of(src), "hints": hints(src, text), "facts": source_facts(src, text)}, indent=1))
+        "title_key": title_key(title_of(src, text)), "url": url_of(src), "hints": hints(src, text), "facts": source_facts(src, text), "tools": dict(TOOLS_USED), "chunk_sha": chunk_sha,
+        "opts": {k: getattr(a, k, None) for k in ("layout", "refs", "tables", "figure_text", "equation_text", "visual")}}, indent=1))
     print("work dir:", out)
     d = {"source": src.name, "sha256": sha_of(src), "words": sum(ulen(c) for c in allc), "script": script_of(text),
          "chunks": [{"id": i, "words": ulen(c), "quote": "", "gist": ""} for i, c in zip(ids, allc)], "elements": els}
@@ -809,6 +840,8 @@ def sha_of(p: pathlib.Path) -> str: return bundle_cached(p)["sha"] if p.is_dir()
 def resolve(arg: str) -> str:
     """A work dir path, or a hash prefix of a cache entry."""
     p = pathlib.Path(arg)
+    hits = [d for d in CACHE.glob(arg + "*") if (d / "ledger.json").exists()] if CACHE.is_dir() and re.fullmatch(r"[0-9a-f]{6,64}", arg) else []
+    if len(hits) == 1: return str(hits[0])                                              # a hash means the CACHE: a folder of that name in the current directory must not win
     if (p / "ledger.json").exists(): return str(p)
     hits = [d for d in CACHE.glob(arg + "*") if (d / "ledger.json").exists()] if CACHE.is_dir() else []
     if len(hits) == 1: return str(hits[0])
@@ -1258,9 +1291,11 @@ def clean_phrase(us: list[str], n: int = 8) -> str:
         if all(ok(x) for x in win) and sum(len(core(x)) >= 3 for x in win) >= n - 3 and any(len(x) > 5 for x in win): return " ".join(win)
     return ""
 
-def tail_hint(t: str) -> str:
-    u = units(norm(t)); k = len(u) * 2 // 3; clean = clean_phrase(u[k:]); unit = "characters" if is_cjk(t) else "words"; head = join_units(u[k:k + (12 if is_cjk(t) else 8)])
-    return f"the last third is {unit} {k + 1}-{len(u)} of {len(u)}; it starts at: \"{head}\"" + (f". A clean phrase you can quote: \"{clean}\"" if clean and clean != head else "")
+def tail_hint(t: str, where_only: bool = False) -> str:
+    """Where the last third starts. Only the first 3 words are shown (6 are needed), so a quote cannot be built from this line alone. A refusal shows the position only."""
+    u = units(norm(t)); k = len(u) * 2 // 3; unit = "characters" if is_cjk(t) else "words"
+    pos = f"the last third is {unit} {k + 1}-{len(u)} of {len(u)}"
+    return pos if where_only else pos + f"; it starts at: \"{join_units(u[k:k + (4 if is_cjk(t) else 3)])}\""
 
 CJK_RUN = re.compile(rf"[{CJK}]+")
 
@@ -1273,42 +1308,70 @@ def gist_terms(t: str) -> set:
     for run in CJK_RUN.findall(t): out |= {run[i:i + 2] for i in range(len(run) - 1)}
     return out
 
-def gist_error(txt: str, quote: str, gist: str):
+def common_terms(outdir, d, e) -> set:
+    """Terms that appear in over a third of the document's chunks ('model', 'results'). They fit every chunk, so they prove nothing."""
+    ch = [c for c in d["chunks"] if c is not e]
+    if len(ch) < 6: return set()
+    n = {}
+    for c in ch:
+        for w in gist_terms(chunk_text(outdir, c["id"])): n[w] = n.get(w, 0) + 1
+    return {w for w, k in n.items() if k * 3 > len(ch)}
+
+def gist_error(txt: str, quote: str, gist: str, common: set = frozenset()):
     """A gist must be about THIS chunk, in its own words and with its own terms. A generic gist, or one built from the quote alone, is refused.
     Needs 3 shared terms (4 for Chinese or Japanese), and 2 (3) of them from the first two thirds of the chunk and not from the quote."""
     if os.environ.get("RR_GIST_CHECK", "on") == "off": return None
-    u = units(norm(txt)); head = gist_terms(join_units(u[: max(len(u) * 2 // 3, 1)])) - gist_terms(quote); g = gist_terms(gist); cj = is_cjk(gist) or is_cjk(txt)
-    shared = g & gist_terms(txt); body = g & head; need, need_body = (4, 3) if cj else (3, 2)
+    txt = re.sub(r"(?m)^\[(?:FIGURE TEXT|EQUATION TEXT|TABLE)[^\]]*\]\s*$", "", txt)                    # the tool's own header words ('figure', 'text', 'printed') fit every such chunk
+    u = units(norm(txt)); small = len(u) < 120                                              # a small figure has a few words: ask for less, and do not strip its common words
+    if small: common = frozenset()
+    u = units(norm(txt)); head = gist_terms(join_units(u[: max(len(u) * 2 // 3, 1)])) - gist_terms(quote) - common; g = gist_terms(gist) - common; cj = is_cjk(gist) or is_cjk(txt)
+    shared = g & gist_terms(txt); body = g & head; need, need_body = ((4, 3) if cj else (3, 2)) if not small else ((3, 2) if cj else (2, 1))
     if len(shared) >= need and len(body) >= need_body: return None
     seen = []                                                      # hint: real words and numbers from the body, spread over it, in reading order
     for w in re.findall(r"[^\W_]+(?:[.,]\d+)*", unicodedata.normalize("NFKC", join_units(u[: max(len(u) * 2 // 3, 1)])).lower()):
         if w in head and w not in seen and (w.isalpha() or w.replace(".", "").replace(",", "").isdigit() or re.search(rf"[{CJK}]", w)): seen.append(w)
     ex = [seen[i * len(seen) // 6] for i in range(6)] if len(seen) >= 6 else seen
     return (f"gist is not about this chunk: it shares {len(shared)} term(s) with it ({len(body)} from the body, not the quote); needs {need} and {need_body}. "
-            f"Rewrite the gist with the chunk's own terms, for example: {', '.join(ex)}")
+            "Read the chunk again. Write the gist with its own terms.")
 
-def mark_one(outdir, d, cid, quote, gist, apply=True):
+def mark_one_inner(outdir, d, cid, quote, gist, apply=True):
     """Return an error string, or None after recording. Caller saves."""
+    if not all(isinstance(x, str) for x in (cid, quote, gist)): return "id, quote and gist must be text"
     e = next((c for c in d["chunks"] if c["id"] == cid), None)
     if not e: return f"no chunk {cid}"
+    if e.get("tries", 0) >= MAX_TRIES: return f"locked: {MAX_TRIES} wrong tries on this chunk. Guessing does not work. Run `extract --force` to start again, then read the chunk"
     i = d["chunks"].index(e)
     q = norm(quote)
     need = 12 if is_cjk(q) else MIN_QUOTE_WORDS
     if ulen(q) < need: return f"quote under {need} " + ("characters" if is_cjk(q) else "words")
     if len(squash(q)) < 6: return "quote has too few letters or digits to prove anything"             # an empty match would pass anywhere
+    if not is_cjk(q) and len(squash(q)) < 16: return "quote has too little text to prove anything: use 6+ real words (16+ letters in all)"       # 'a b c d e f' matches any 6 letters in a chunk
     if any(c["quote"] and squash(c["quote"]) == squash(q) for c in d["chunks"] if c is not e): return "this quote is already used for another chunk"
     txt = chunk_text(outdir, cid)
     if squash(q) not in squash(tail_third(txt)):                           # case, hyphens and spacing may differ: the letters must match
-        return f"quote is not from the LAST THIRD of this chunk ({tail_hint(txt)}). Copy 6+ words from there."
+        return f"quote is not from the LAST THIRD of this chunk ({tail_hint(txt, True)}). Read it and copy 6+ words from there."
     if ulen(gist) < (10 if is_cjk(gist) else 5): return "gist too short (5 words, or 10 characters in Chinese or Japanese)"
-    err = gist_error(txt, q, gist)
+    if ulen(gist) > (150 if is_cjk(gist) else 60): return "gist too long: one sentence, 60 words at most"             # a long list of common words fits every chunk
+    if any(c["gist"] and squash(c["gist"]) == squash(gist) for c in d["chunks"] if c is not e): return "this gist is already used for another chunk"
+    err = gist_error(txt, q, gist, common_terms(outdir, d, e))
     if err: return err
-    if apply: e["quote"], e["gist"] = q, norm(gist)
+    if apply:
+        e["quote"], e["gist"] = q, norm(gist)
+        if os.environ.get("RR_GIST_CHECK", "on") == "off": e["unchecked"] = True               # verify says so: a reader can see the gist check was off
     return None
+
+MAX_TRIES = 10
+
+def mark_one(outdir, d, cid, quote, gist, apply=True):
+    """Return an error string, or None after recording. Caller saves. Every refusal counts: after MAX_TRIES wrong tries a chunk locks."""
+    err = mark_one_inner(outdir, d, cid, quote, gist, apply)
+    e = next((c for c in d["chunks"] if c["id"] == cid), None) if isinstance(cid, str) else None
+    if err and apply and e is not None and not err.startswith("locked"): e["tries"] = e.get("tries", 0) + 1
+    return err
 
 def cmd_mark(a):
     d = load(a.outdir); err = mark_one(a.outdir, d, a.cid, a.quote, a.gist)
-    if err: sys.exit(f"REFUSE: {err}")
+    if err: save(a.outdir, d); sys.exit(f"REFUSE: {err}")
     save(a.outdir, d); print(f"{a.cid} marked" + ("\nALL CHUNKS MARKED. digest.md saved. Next: write notes, then verify." if write_digest(a.outdir, d) else ""))
 
 def cmd_markbatch(a):
@@ -1317,6 +1380,7 @@ def cmd_markbatch(a):
     raw = sys.stdin.read() if a.file == "-" else rtext(a.file)
     try: items = json.loads(raw)
     except ValueError as ex: sys.exit(f"REFUSE: bad JSON ({ex})")
+    if not isinstance(items, list) or not items or not all(isinstance(i, dict) for i in items): sys.exit("REFUSE: send a JSON list with at least one {id, quote, gist}")
     d = load(a.outdir); saved, bad = [], []
     for it in items:
         err = mark_one(a.outdir, d, it.get("id", ""), it.get("quote", ""), it.get("gist", ""))
@@ -1466,14 +1530,64 @@ def cmd_status(a):
     return not missing
 
 CITE = re.compile(r'>\s*"([^"]{20,})"\s*\(([ctfq]\d{3})\)')
-REF = re.compile(r"\(([ctfq]\d{3})\)")
+REF = re.compile(r"[(（]([ctfq]\d{3})[)）]")
+
+def reextract_error(outdir, meta) -> str:
+    """Extract the source again, here and now, and compare every chunk with the cache. Anyone who can write the cache can forge chunks AND their hashes; this check needs the real file."""
+    import contextlib, tempfile
+    src, opts = pathlib.Path(meta.get("source", "")), meta.get("opts")
+    if not opts or not meta.get("chunk_sha"): return "meta.json has no extraction record (a cache from an old version, or edited). Run `extract --force` on the source"
+    if not src.exists(): return f"the source file is gone ({src}). The cache cannot be checked against it"
+    if sha_of(src) != meta.get("sha256"): return "the source file changed since it was read. Read it again"
+    with tempfile.TemporaryDirectory() as tmp:
+        ns = argparse.Namespace(file=str(src), outdir=str(pathlib.Path(tmp) / "fresh"), force=True, **opts)
+        sink = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink): cmd_extract(ns)
+        except SystemExit: return "the source could not be extracted again to check the cache"
+        fresh = pathlib.Path(ns.outdir) / "chunks"; old = pathlib.Path(outdir) / "chunks"
+        a, b = {p.name: p.read_bytes() for p in fresh.glob("*.txt")}, {f"{k[1]}.txt": v for k, v in PIN.items() if k[0] == str(outdir)}
+        fl, cl = json.loads(rtext(pathlib.Path(ns.outdir) / "ledger.json")), json.loads(rtext(pathlib.Path(outdir) / "ledger.json"))
+    shape = lambda L: ([(c["id"], c["words"]) for c in L["chunks"]], sorted((e["id"], e["kind"]) for e in L.get("elements", [])), L.get("words"))
+    if shape(fl) != shape(cl): return "the ledger lists other chunks, words or elements than a fresh extraction of the source. The ledger was changed"
+    odd = untrusted_tools(TOOLS_USED)                                                     # meta.json can be forged too: judge the tools used NOW
+    if odd: return "the fresh extraction ran with a tool outside the system folders (" + "; ".join(odd) + "). Run verify in your own shell, or set RR_TRUSTED_TOOLS"
+    if a.keys() != b.keys(): return "the cache has other chunks than a fresh extraction of the source. The cache was changed"
+    diff = sorted(k for k in a if a[k] != b[k])
+    return f"chunk(s) {', '.join(x[:-4] for x in diff[:5])} differ from a fresh extraction of the source. The cache was changed" if diff else ""
 
 def cmd_verify(a):
     ok = cmd_status(a); d = load(a.outdir); ids = {c["id"] for c in d["chunks"]}; bad = []; warn = []
+    cdir = pathlib.Path(a.outdir) / "chunks"; PIN.clear()
+    if cdir.is_symlink() or any(f.is_symlink() for f in cdir.glob("*")): sys.exit("REFUSE: the chunks folder or a chunk file is a link. The cache was changed")
+    for f in cdir.glob("*.txt"): PIN[(str(a.outdir), f.stem)] = f.read_bytes()
     text_ids = [c["id"] for c in d["chunks"] if c["id"].startswith("c")]; texts = {i: chunk_text(a.outdir, i) for i in ids}
     clean = lambda t: unicodedata.normalize("NFKC", norm(t)).replace(",", "")
     chunk_nums = {i: numbers_in(texts[i]) for i in ids}; src_nums = set().union(*chunk_nums.values()) if chunk_nums else set(); cited = set()
     meta = json.loads(rtext(pathlib.Path(a.outdir) / "meta.json")); fx = meta.get("facts") or {}
+    for cid, want in (meta.get("chunk_sha") or {}).items():                    # a chunk edited after extraction, or a mark that no longer fits its chunk
+        got = hashlib.sha256(PIN[(str(a.outdir), cid)]).hexdigest()[:16] if (str(a.outdir), cid) in PIN else ""
+        if got != want: bad.append(f"chunk {cid} changed after extraction")
+    for c in d["chunks"]:                                                                  # the ledger is a file: run every mark check again, with the same rules as at marking
+        if not c["quote"]: continue
+        saved = c.get("tries", 0); c["tries"] = 0
+        err = mark_one_inner(a.outdir, d, c["id"], c["quote"], c["gist"], apply=False); c["tries"] = saved
+        if err and not (c.get("unchecked") and err.startswith("gist is not about")): bad.append(f"{c['id']}: the saved mark fails the mark rules now: {err}")
+    if any(not re.fullmatch(r"[a-z]\d{3}", c["id"]) for c in d["chunks"]): bad.append("the ledger holds a chunk id that is not of the form c001. The ledger was changed")
+    dflt = {"layout": False, "refs": "skip", "tables": "read", "figure_text": "on", "equation_text": "on", "visual": False}
+    odd_opts = {k: v for k, v in (meta.get("opts") or {}).items() if dflt.get(k) != v}
+    if odd_opts: warn.append("the source was extracted with non-default options (" + ", ".join(f"{k}={v}" for k, v in odd_opts.items()) + "). Items may be left out on purpose: the notes must still name them after 'Not read:'")
+    err = reextract_error(a.outdir, meta)
+    if err: (warn if a.trust_cache else bad).append(err + ("" if a.trust_cache else " (--trust-cache skips this check; only your own run of it counts)"))
+    odd = untrusted_tools(meta.get("tools") or {})
+    if odd: bad.append("the text came from a tool outside the system folders (" + "; ".join(odd) + "). A fake tool could feed any text. Use the system tool, or set RR_TRUSTED_TOOLS to its folder")
+    src_path = pathlib.Path(meta.get("source", ""))
+    if a.source:
+        want = find_file(a.source, allow_dir=True)
+        if sha_of(want) != meta.get("sha256"): bad.append(f"this folder was made from another source than {a.source} (hash {meta.get('sha256', '')[:16]}, source {meta.get('source')}). It does not prove a read of {a.source}")
+    print(f"source: {meta.get('source')} (sha256 {meta.get('sha256', '')[:16]}). Check that this is the file you asked about, or pass --source <file>")
+    off = [c["id"] for c in d["chunks"] if c.get("unchecked")]
+    if off and os.environ.get("RR_GIST_CHECK", "on") != "off": bad.append(f"the gist check was OFF when {len(off)} chunk(s) were marked ({', '.join(off[:5])}). Those gists prove nothing. Mark them again")
     for n in a.notes:
         t = rtext(n)
         mp = re.search(r"(?im)(?<![A-Za-z])(?:pages?|slides?)[ \t*_]*[:=][ \t*_]*(\d+)", t)
@@ -1501,6 +1615,7 @@ def cmd_verify(a):
                 elif refs and not any(key in chunk_nums[r] for r in refs):
                     where = [i for i in sorted(ids) if key in chunk_nums[i]][:3]
                     bad.append(f"{n} line {ln_no}: number {key} is not in the chunk(s) you cited ({', '.join(refs)}). It appears in: {', '.join(where)}. Line: {ln.strip()[:80]}")
+    if a.notes and text_ids and not (cited & set(text_ids)): bad.append("notes cite no chunk. Cite each claim like (c012): notes with no citation prove nothing")
     if a.notes and len(text_ids) >= 6:                                          # long documents: models neglect the middle (arXiv 2410.23609), so check the notes span it
         thirds = [text_ids[i * len(text_ids) // 3:(i + 1) * len(text_ids) // 3] for i in range(3)]
         for name, grp in zip(("first", "middle", "last"), thirds):
@@ -1642,7 +1757,7 @@ def main():
     x = s.add_parser("next"); x.add_argument("outdir", metavar="hash"); x.add_argument("-n", type=int, default=1); x.set_defaults(f=cmd_next)
     x = s.add_parser("mark-batch"); x.add_argument("outdir", metavar="hash"); x.add_argument("file", help="JSON file or - for stdin"); x.set_defaults(f=cmd_markbatch)
     x = s.add_parser("status"); x.add_argument("outdir", metavar="hash"); x.set_defaults(f=lambda a: sys.exit(0 if cmd_status(a) else 1))
-    x = s.add_parser("verify"); x.add_argument("outdir", metavar="hash"); x.add_argument("notes", nargs="*"); x.add_argument("--allow", action="append", default=[]); x.add_argument("--strict", action="store_true", help="fail (not warn) when the notes skip a third of the document"); x.set_defaults(f=cmd_verify)
+    x = s.add_parser("verify"); x.add_argument("outdir", metavar="hash"); x.add_argument("notes", nargs="*"); x.add_argument("--allow", action="append", default=[]); x.add_argument("--trust-cache", action="store_true"); x.add_argument("--source"); x.add_argument("--strict", action="store_true", help="fail (not warn) when the notes skip a third of the document"); x.set_defaults(f=cmd_verify)
     x = s.add_parser("vault"); x.add_argument("outdir", metavar="hash"); x.add_argument("vaultdir"); x.add_argument("--keywords"); x.set_defaults(f=cmd_vault)
     a = p.parse_args()
     if a.cmd not in ("extract", "check", "scan", "list", "recall", "doctor", "install", "help", "read", "digest", "facts"): a.outdir = resolve(a.outdir)

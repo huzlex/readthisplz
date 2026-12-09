@@ -28,7 +28,7 @@ def cli(args, env=None, cwd=None, input=None):
     if cwd: os.chdir(cwd)
     e = os.environ
     core.CACHE = pathlib.Path(e.get("RR_CACHE", pathlib.Path.home() / ".claude" / "readthisplz-cache")); core.MAX_WORDS = int(e.get("RR_MAX_WORDS", "300000"))
-    core.MAX_ROWS = int(e.get("RR_MAX_ROWS", "20000")); core.INK_PCT = float(e.get("RR_INK_PCT", "2.0")); core.LAYOUT = False; core.INV_WARN.clear(); core.INV_LD.clear()
+    core.MAX_ROWS = int(e.get("RR_MAX_ROWS", "20000")); core.INK_PCT = float(e.get("RR_INK_PCT", "2.0")); core.LAYOUT = False; core.INV_WARN.clear(); core.INV_LD.clear(); core.TOOLS_USED.clear(); core.PIN.clear()
     for k, v in vars(core).items():
         if k.endswith("_CACHE") and isinstance(v, dict): v.clear()
     sys.argv = ["rtplz", *map(str, args)]; sys.stdin = io.StringIO(input or "")

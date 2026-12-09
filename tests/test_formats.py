@@ -80,7 +80,7 @@ class F(unittest.TestCase):
         n = self.d / "n.md"; n.write_text("Summary only.\n"); bad = self.rr("verify", str(h), str(n))
         self.assertNotEqual(bad.returncode, 0); self.assertIn("Images x2", bad.stdout)
         self.assertNotEqual(self.rr("view", str(h), "F01", "--code", "abcd", "--gist", "a diagram of the widget with many labelled parts").returncode, 0)
-        n.write_text("Not read: Images x2\n"); self.assertEqual(self.rr("verify", str(h), str(n)).returncode, 0)
+        n.write_text("Claim (c001).\nNot read: Images x2\n"); self.assertEqual(self.rr("verify", str(h), str(n)).returncode, 0)
 
     def test_pptx_slides_in_numeric_order_with_notes(self):
         f = self.d / "deck.pptx"; make_pptx(f); h = self.work(self.rr("extract", str(f)).stdout); t = self.chunk(h)

@@ -18,7 +18,7 @@ class L(unittest.TestCase):
         h = pathlib.Path(self.env["RR_CACHE"]) / [l for l in r.stdout.splitlines() if l.startswith("work dir:")][0].split("work dir:")[1].strip().replace(chr(92), "/").split("/")[-1]
         return r.stdout, h, json.loads((h / "ledger.json").read_text())
     def chunk(self, h, cid="c001"): return (h / "chunks" / f"{cid}.txt").read_text(encoding="utf-8")
-    def mark(self, h, cid, quote, gist="这一段已经读完并且做了标记确认"): return self.rr("mark", str(h), cid, "--quote", quote, "--gist", gist)
+    def mark(self, h, cid, quote, gist=None): return self.rr("mark", str(h), cid, "--quote", quote, "--gist", gist or "这一段已经读完并且做了标记确认" + cid)
 
     def test_chinese_without_spaces_is_chunked_by_characters_not_as_one_word(self):
         out, h, led = self.read("zh.txt", zh(150)); text_chunks = [c for c in led["chunks"] if c["id"].startswith("c")]
@@ -37,8 +37,8 @@ class L(unittest.TestCase):
 
     def test_the_refusal_names_characters_and_offers_a_clean_phrase_for_chinese(self):
         out, h, led = self.read("zh.txt", zh(120)); r = self.mark(h, "c001", self.chunk(h)[:30])
-        self.assertIn("the last third is characters", r.stderr); self.assertIn("A clean phrase you can quote:", r.stderr)
-        phrase = r.stderr.split('A clean phrase you can quote: "')[1].split('"')[0]; self.assertEqual(len(phrase), 12); self.assertEqual(self.mark(h, "c001", phrase).returncode, 0)
+        self.assertIn("the last third is characters", r.stderr); self.assertNotIn("clean phrase", r.stderr); self.assertNotIn("starts at", r.stderr)
+        self.assertEqual(self.mark(h, "c001", self.chunk(h)[-30:]).returncode, 0)
 
     def test_an_empty_or_symbol_only_quote_can_never_match_anything(self):                  # the hole: stripping non-ASCII left CJK quotes EMPTY, and '' is in every string
         out, h, led = self.read("zh.txt", zh(120))
@@ -89,7 +89,7 @@ class L(unittest.TestCase):
         self.assertTrue(any("准确" in n or "方法" in n or "实验" in n for n in names), names)
         rec = self.rr("recall", "准确率"); self.assertIn("quote:", rec.stdout); self.assertNotIn("NO MATCH", rec.stdout)
         ru = " ".join("Метод показал точность выше базового уровня в эксперименте номер %d, это подтверждает результат." % i for i in range(200)); o3, h3, l3 = self.read("ru.txt", ru)
-        for c in l3["chunks"]: self.mark(h3, c["id"], " ".join(self.chunk(h3, c["id"]).split()[-8:]), "русский текст прочитан и отмечен")
+        for c in l3["chunks"]: self.mark(h3, c["id"], " ".join(self.chunk(h3, c["id"]).split()[-8:]), "русский текст прочитан и отмечен " + c["id"])
         self.assertEqual(self.rr("vault", str(h3), str(self.d / "v2")).returncode, 0); self.assertTrue(any("точност" in p.stem for p in (self.d / "v2" / "Keywords").iterdir()))
 
     def test_docx_and_html_in_chinese_are_read(self):

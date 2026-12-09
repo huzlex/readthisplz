@@ -198,6 +198,26 @@ A gist must be about its own chunk. The tool counts content terms (words of 4+ l
 
 This blocks the cheapest fake: copy the last words, write a vague gist. It does not block a program that copies terms from the chunk. Nothing can prove understanding. It makes skimming fail.
 
+## Can a lazy agent fake the reading?
+
+I ran a red team in 2026-12. Lazy Sonnet, Opus and Fable agents tried to reach `ALL CHUNKS MARKED` without reading. Each hole they found is now closed and has a test.
+
+| What the lazy agent did | Fix |
+|---|---|
+| Pasted the quote words and gist terms that a refusal printed | A refusal shows the word range and counts only. |
+| Quote `t i o n o f` (6 single letters) | A quote needs 6+ words and 16+ letters. |
+| One gist of common words ("model, data, results") for every chunk | Terms in over a third of the chunks do not count. A repeated gist, or one over 60 words, is refused. |
+| Brute-force guessing | 10 wrong tries lock a chunk. |
+| Notes with no citation | `verify` fails. |
+| `RR_GIST_CHECK=off` | The ledger records it. `verify` fails unless you also set it off. |
+| A fake `pdftotext` first on `PATH` | The tool records the program it used. `verify` fails if it is outside the system folders. `RR_TRUSTED_TOOLS` adds a folder. |
+| A decoy file extracted into the real folder | A cache folder holds only the source it is named after. |
+| Chunk files and hashes overwritten by hand | `verify` extracts the source again and compares every chunk. Missing records, a missing source or a changed source fail too. `--trust-cache` turns that into a warning: only your own run without it counts. |
+| `ledger.json` edited (quote `.`, placeholder gists) | `verify` runs every mark check again on every saved entry. |
+| An empty batch `[]` that printed `ALL CHUNKS MARKED` | An empty or malformed batch is refused. |
+
+What is left: a program that reads the real chunk text can still write plausible quotes and gists. That program sees what an honest reader sees. Run `verify` yourself, in your own shell, with your own `PATH`. An agent can set the environment variables in its own call.
+
 ## How do I check the agent really looked at the file?
 
 Ask for the basics. `rtplz facts <hash>` prints the page count, author, title, date and word count. The tool takes them from the file, not from the agent. If the notes state a different page count, `verify` fails. If the author is not in the file, the tool says so and shows the lines under the title as unverified. It never guesses.
