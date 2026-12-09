@@ -45,7 +45,7 @@ class E(unittest.TestCase):
     def rr(self, *a, stdin=None): return subprocess.run([*CMD, *a], capture_output=True, text=True, encoding="utf-8", env=self.env, input=stdin)
     def extract(self, *flags):
         r = self.rr("extract", str(self.pdf), *flags); self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        return pathlib.Path(self.env["RR_CACHE"]) / [l for l in r.stdout.splitlines() if l.startswith("work dir:")][0].split("/")[-1], r.stdout
+        return pathlib.Path(self.env["RR_CACHE"]) / [l for l in r.stdout.splitlines() if l.startswith("work dir:")][0].split("work dir:")[1].strip().replace(chr(92), "/").split("/")[-1], r.stdout
     def mark_all(self, h):
         for c in json.loads((h / "ledger.json").read_text())["chunks"]:
             t = (h / "chunks" / f"{c['id']}.txt").read_text().split()

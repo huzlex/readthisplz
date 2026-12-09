@@ -90,7 +90,7 @@ class T(unittest.TestCase):
 
     def test_curly_apostrophe_in_source_matches_ascii_quote(self):
         d = pathlib.Path(tempfile.mkdtemp()); body = " ".join(f"u{i}" for i in range(300)) + " the author\u2019s model is not \u201csparse\u201d at all today"
-        (d / "c.txt").write_text(body); o = str(d / "o"); rr("extract", str(d / "c.txt"), o)
+        (d / "c.txt").write_text(body, encoding="utf-8"); o = str(d / "o"); rr("extract", str(d / "c.txt"), o)
         r = rr("mark", o, "c001", "--quote", "the author's model is not \"sparse\" at all today", "--gist", "typography folding works in the check")
         self.assertEqual(r.returncode, 0, r.stderr)
 
