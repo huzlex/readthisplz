@@ -164,7 +164,7 @@ Chinese, Japanese and Korean work, as do Russian, Greek, accented Latin text and
 | `rtplz limits <hash>` | Lists everything that needs an extra tool (image viewer, math OCR) and the known limits of this read. |
 | `rtplz status <hash>` | Coverage: chunks and words read, a short NOT READ summary. The full list is in `limits`. |
 | `rtplz help <topic>` | Detail on demand: `formats`, `quotes`, `notes`, `limits`, `troubleshooting`. The skill file stays short and points here. |
-| `rtplz verify <hash> notes.md [--strict]` | Fails on a gap, a fake quote, a number not in the cited chunk, or an unnamed unread item. Warns on a skipped third. |
+| `rtplz verify <hash> notes.md --source <file> [--strict]` | Fails on a gap, a fake quote, a number not in the cited chunk, or an unnamed unread item. It also extracts the source again and compares every chunk, re-checks every saved mark, and fails on a forged cache, a fake tool or another source. Warns on a skipped third. Run it in your own shell. |
 | `rtplz vault <hash> <dir> --keywords a,b,c` | Builds the Obsidian vault. Only after 100% coverage. |
 | `rtplz recall <words...>` | Searches every chunk already read, across all papers. |
 | `rtplz list` | Shows what is cached. |
