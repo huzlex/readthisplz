@@ -210,7 +210,7 @@ For saved web pages (`.html`), scripts, menus and tags are stripped before readi
 
 ## Constraints
 
-These are not fixed, and the tool does not hide them.
+These are not fixed,currently work in progress.
 
 1. **Seen is not understood.** The checks prove the agent saw the text, the page image and the printed labels. They cannot prove understanding.
 2. **No vision means no figures.** An agent without image input cannot view a figure. The item stays NOT READ, and the notes must say so.
